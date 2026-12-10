@@ -1,0 +1,246 @@
+"""Offline end-to-end acceptance using loopback only and simulated proxy settings."""
+import asyncio
+import dataclasses
+import secrets
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+from http.cookies import SimpleCookie
+
+from .auth import BrowserAuthenticator
+from .clash import ClashState
+from .config import Config, ProbeSpec
+from .guard import Guard
+from .entry import inspect_current_login
+from .models import AuthCode, Credentials, FormEvidence, NetworkSnapshot, State
+from .probes import Connectivity
+from .recovery import JournalStore, ProxyCoordinator
+from .reports import ReportStore
+from .system_proxy import SystemProxy
+from .security import CredentialVault
+
+
+class MockPortal:
+    def __init__(self, require_bootstrap=False):
+        self.online = False
+        self.tokens = set()
+        self.submissions = 0
+        self.require_bootstrap = require_bootstrap
+        self.flow_tokens = set()
+        self.sessions = set()
+        self.initializations = 0
+        owner = self
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def send(self, body, status=200, location=None, cookie=None):
+                payload = body.encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(payload)))
+                if location:
+                    self.send_header("Location", location)
+                if cookie:
+                    self.send_header("Set-Cookie", cookie)
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_GET(self):
+                path = urlsplit(self.path).path
+                if path == "/bootstrap":
+                    flow = secrets.token_hex(16)
+                    owner.flow_tokens.add(flow)
+                    suffix = "&captcha=1" if "captcha=1" in self.path else ""
+                    self.send("", 302, "/initialize?flowSessionId=" + flow + suffix)
+                elif path == "/initialize":
+                    flow = parse_qs(urlsplit(self.path).query).get("flowSessionId", [""])[0]
+                    if flow not in owner.flow_tokens:
+                        self.send("", 302, "http://127.0.0.1:65533/outside")
+                        return
+                    owner.flow_tokens.remove(flow)
+                    session = secrets.token_hex(16)
+                    owner.sessions.add(session)
+                    owner.initializations += 1
+                    target = "/login?captcha=1" if "captcha=1" in self.path else "/login"
+                    self.send("", 302, target, cookie="portal_session=" + session + "; Path=/; HttpOnly; SameSite=Lax")
+                elif path == "/internet":
+                    self.send("ONLINE" if owner.online else "", 200 if owner.online else 302,
+                              None if owner.online else "/login")
+                elif path == "/connected":
+                    self.send("您已成功连接网络")
+                elif path == "/leave":
+                    self.send("", 302, "http://127.0.0.1:65533/outside")
+                elif path == "/login":
+                    cookies = SimpleCookie(self.headers.get("Cookie", ""))
+                    session = cookies.get("portal_session")
+                    if owner.require_bootstrap and (not session or session.value not in owner.sessions):
+                        self.send("", 302, "http://127.0.0.1:65533/outside")
+                        return
+                    token = secrets.token_hex(16)
+                    owner.tokens.add(token)
+                    captcha = '<input name="captcha_code" placeholder="验证码">' if "captcha" in self.path else ""
+                    error = '<p>用户名或密码错误</p>' if "wrong" in self.path else ""
+                    self.send('<!doctype html><meta charset="utf-8">' + error +
+                        '<form method="post" action="/login"><input name="username">'
+                        '<input name="password" type="password">'
+                        '<input name="execution" type="hidden">' + captcha +
+                        '<button type="submit">立即登录</button></form>'
+                        '<script>document.querySelector("[name=execution]").value="' + token + '";</script>')
+                else:
+                    self.send("not found", 404)
+
+            def do_POST(self):
+                owner.submissions += 1
+                body = self.rfile.read(min(int(self.headers.get("Content-Length", 0)), 8192)).decode()
+                fields = parse_qs(body)
+                token = fields.get("execution", [""])[0]
+                valid = token in owner.tokens
+                owner.tokens.discard(token)
+                if valid and fields.get("username") == ["test-account"] and fields.get("password") == ["test-password"]:
+                    owner.online = True
+                    self.send("", 303, "/connected")
+                else:
+                    self.send("", 303, "/login?wrong=1")
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.origin = "http://127.0.0.1:" + str(self.server.server_port)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_args):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=3)
+
+
+class MockSystem:
+    def __init__(self):
+        self.state = SystemProxy(3, "127.0.0.1:7897", "<local>")
+        self.writes = []
+
+    def read(self):
+        return self.state
+
+    def set_flags(self, flags):
+        self.writes.append(flags)
+        self.state = dataclasses.replace(self.state, flags=flags)
+
+
+class MockClash:
+    def read(self):
+        # No real localhost proxy probe; smoke test is isolated from the user's Clash.
+        return ClashState(available=True, tun_enabled=False, identity="offline-fixture", proxy_url="")
+
+
+class MockNetwork:
+    def snapshot(self, _cfg):
+        return NetworkSnapshot("offline-fixture", "WLAN", "offline-fixture", True, "127.0.0.1", "127.0.0.1", (), 1, 1)
+
+
+class MockVault:
+    def get(self):
+        return Credentials("test-account", "test-password")
+
+
+class MockCredentialStore:
+    """Strict Pywin32 boundary simulator; never touches the Windows vault."""
+    CRED_TYPE_GENERIC = 1
+    CRED_PERSIST_LOCAL_MACHINE = 2
+    CRED_MAX_CREDENTIAL_BLOB_SIZE = 2560
+
+    def __init__(self):
+        self.data = {}
+        self.text_received = False
+
+    def CredWrite(self, data, flags):
+        if not isinstance(data["CredentialBlob"], str):
+            raise TypeError("credential_write_requires_unicode_text")
+        self.text_received = True
+        self.data[data["TargetName"]] = {**data, "CredentialBlob": data["CredentialBlob"].encode("utf-16-le")}
+
+    def CredRead(self, target, kind, flags):
+        return dict(self.data[target])
+
+    def CredDelete(self, target, kind, flags):
+        self.data.pop(target, None)
+
+
+class InitialInterference:
+    def __init__(self, wrapped):
+        self.wrapped = wrapped
+        self.first = True
+
+    async def inspect(self, entry):
+        if self.first:
+            self.first = False
+            return FormEvidence(False, AuthCode.UNREACHABLE)
+        return await self.wrapped.inspect(entry)
+
+    async def authenticate(self, credentials, entry):
+        return await self.wrapped.authenticate(credentials, entry)
+
+
+async def smoke(directory: Path):
+    import tkinter
+    window = tkinter.Tk()
+    try:
+        window.withdraw()
+        window.update_idletasks()
+        tcl_version = window.tk.call("info", "patchlevel")
+    finally:
+        window.destroy()
+    directory.mkdir(parents=True, exist_ok=True)
+    cases = {"bundled_tk_window": True}
+    native_api = CredentialVault()._api()  # import only: do not read/write real entries
+    cases["windows_credential_component"] = callable(native_api.CredWrite) and callable(native_api.CredRead)
+    credential_store = MockCredentialStore()
+    vault = CredentialVault(backend=credential_store)
+    vault.set("test-account", "test-password")
+    cases["credential_unicode_payload"] = credential_store.text_received
+    cases["credential_readback"] = vault.get() == Credentials("test-account", "test-password")
+    vault.delete()
+    cases["credential_simulated_cleanup"] = not credential_store.data
+    with MockPortal(require_bootstrap=True) as portal:
+        # This config exists only in memory; it can never enable production auto-auth.
+        cfg = Config(enabled=True, interface_guid="offline-fixture", ssid="offline-fixture",
+                     page_verified=True, probes_verified=True,
+                     portal_origin=portal.origin, entry_url=portal.origin + "/login", auth_path="/login", failure_threshold=1,
+                     verify_delay=0, probes=[ProbeSpec(portal.origin + "/internet", body="ONLINE")])
+        auth = BrowserAuthenticator(cfg, directory / "smoke-browser")
+        snapshot = MockNetwork().snapshot(cfg)
+        probes = Connectivity(cfg, bootstrap_url=portal.origin + "/bootstrap")
+        cases["portal_redirect_not_online"] = not (await probes.check(snapshot)).online
+        evidence = await inspect_current_login(cfg, MockNetwork(), probes, auth)
+        cases["unique_login_controls"] = evidence.ready
+        cases["fresh_entry_initialization"] = portal.initializations == 1 and evidence.entry_source == "network_redirect"
+        report_path = ReportStore(directory / "reports").save(evidence)
+        cases["local_inspection_report"] = report_path.exists() and bool(evidence.structure[0]["visible_buttons"])
+        # CredRead converts LastWritten with the same native FILETIME helper.
+        # Trigger that lazy win32timezone import without reading any credentials.
+        import win32file
+        cases["windows_native_filetime_conversion"] = bool(win32file.FindFilesW(str(report_path)))
+        captcha_probes = Connectivity(cfg, bootstrap_url=portal.origin + "/bootstrap?captcha=1")
+        captcha_entry = await captcha_probes.discover_entry(snapshot)
+        cases["captcha_no_submission"] = (await auth.inspect(captcha_entry.portal_url)).code == AuthCode.CAPTCHA and portal.submissions == 0
+        system = MockSystem()
+        journal = JournalStore(directory / "smoke-journal.json", encrypt=False)
+        coordinator = ProxyCoordinator(system, MockClash(), journal)
+        guard = Guard(cfg, MockNetwork(), probes, InitialInterference(auth), coordinator, MockVault())
+        before_auth = portal.initializations
+        await guard.tick()
+        cases["offline_auto_auth"] = guard.status.state == State.ONLINE and portal.submissions == 1
+        cases["fresh_flow_before_submission"] = portal.initializations == before_auth + 2
+        cases["proxy_restored"] = system.writes == [1, 3] and not coordinator.pending()
+        await guard.tick()
+        cases["no_repeat_when_online"] = portal.submissions == 1
+        # Crash compensation on a new controller instance, still simulated settings.
+        await coordinator.disable_system()
+        restarted = ProxyCoordinator(system, MockClash(), journal)
+        cases["restart_compensation"] = (await restarted.restore()).complete and system.state.flags == 3
+    return {"ok": all(cases.values()), "cases": cases, "tk_version": tcl_version,
+            "model_calls": 0, "external_network_calls": 0, "real_credentials_used": False,
+            "real_proxy_changed": False, "real_login_tested": False, "credential_store_simulated": True}

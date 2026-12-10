@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=75", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "internet-guard"
+version = "0.1.5"
+description = "Offline Windows captive-portal guardian with recoverable Clash coordination"
+requires-python = ">=3.12"
+dependencies = [
+  "httpx>=0.28,<1", "playwright>=1.55,<2", "pystray>=0.19.5,<1",
+  "Pillow>=11,<13", "PyYAML>=6,<7", "pywin32>=311; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<10", "pytest-asyncio>=1,<2", "pyinstaller>=6.16,<7"]
+
+[project.scripts]
+internet-guard = "internet_guard.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+asyncio_mode = "auto"
+testpaths = ["tests"]

@@ -1,0 +1,136 @@
+import json
+import hashlib
+import os
+import tempfile
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from urllib.parse import urlsplit, parse_qs
+
+
+def atomic_write(path: Path, data: bytes):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".guard-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+@dataclass
+class ProbeSpec:
+    url: str
+    status: int = 200
+    body: str | None = None
+
+
+@dataclass
+class Config:
+    schema: int = 1
+    enabled: bool = False
+    interface_alias: str = "WLAN"
+    interface_guid: str = ""
+    ssid: str = ""
+    portal_origin: str = "http://portal.example"
+    entry_url: str = "http://portal.example/portal/"
+    page_verified: bool = False
+    probes_verified: bool = False
+    page_signature: str = ""
+    probe_signature: str = ""
+    username_selector: str = 'input[name="username"]'
+    password_selector: str = 'input[name="password"]'
+    submit_selector: str = 'button:has-text("立即登录"), input[type="submit"][value="立即登录"]'
+    auth_path: str = "/cas-sso/login"
+    interval: float = 15
+    probe_timeout: float = 5
+    failure_threshold: int = 3
+    auth_timeout: float = 60
+    verify_delay: float = 3
+    allow_proxy_adjustment: bool = True
+    clash_config_path: str = ""
+    probes: list[ProbeSpec] = field(default_factory=lambda: [
+        ProbeSpec("http://www.msftconnecttest.com/connecttest.txt", body="Microsoft Connect Test"),
+        ProbeSpec("https://www.baidu.com/"),
+    ])
+
+    def trusted(self, url: str):
+        try:
+            u, origin = urlsplit(url), urlsplit(self.portal_origin)
+            return (u.scheme in ("http", "https") and not u.username and not u.password
+                    and u.hostname == origin.hostname
+                    and (u.port or (443 if u.scheme == "https" else 80))
+                    == (origin.port or (443 if origin.scheme == "https" else 80))
+                    and u.scheme == origin.scheme)
+        except ValueError:
+            return False
+
+    def target(self, snapshot):
+        return bool(self.interface_guid and snapshot.guid.lower() == self.interface_guid.lower()
+                    and snapshot.ssid == self.ssid and not snapshot.error)
+
+    def signature(self, page=False):
+        data = (["fresh-network-entry-v1", self.interface_guid, self.ssid, self.portal_origin, self.entry_url,
+                 self.username_selector, self.password_selector, self.submit_selector, self.auth_path] if page else
+                [self.interface_guid, self.ssid, [asdict(p) for p in self.probes]])
+        return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+
+    def validate(self):
+        if self.schema != 1 or not self.trusted(self.entry_url):
+            raise ValueError("invalid_portal_configuration")
+        if (not self.auth_path.startswith("/") or self.auth_path.startswith("//")
+                or any(c in self.auth_path for c in ("?", "#", "\\"))):
+            raise ValueError("invalid_auth_path")
+        transient = {"flowsessionid", "sessionid", "execution", "ticket", "password", "croypto", "captcha_payload"}
+        if any(k.lower() in transient for k in parse_qs(urlsplit(self.entry_url).query, keep_blank_values=True)):
+            raise ValueError("persisted_entry_contains_transient_credentials")
+        if not (5 <= self.interval <= 300 and 1 <= self.probe_timeout <= 30
+                and 1 <= self.failure_threshold <= 10 and 10 <= self.auth_timeout <= 120
+                and 0 <= self.verify_delay <= 30):
+            raise ValueError("invalid_timing")
+        if not 1 <= len(self.probes) <= 5:
+            raise ValueError("invalid_probes")
+        for p in self.probes:
+            u = urlsplit(p.url)
+            if u.scheme not in ("http", "https") or not u.hostname or u.username or u.password:
+                raise ValueError("invalid_probe_url")
+            if u.scheme == "http" and p.body is None:
+                raise ValueError("http_probe_requires_expected_body")
+        if not any(urlsplit(p.url).scheme == "https" for p in self.probes):
+            raise ValueError("https_probe_required")
+        if self.enabled and not (self.interface_guid and self.page_verified and self.probes_verified):
+            raise ValueError("setup_not_verified")
+
+
+class ConfigStore:
+    def __init__(self, directory: Path):
+        self.directory = directory
+        self.path = directory / "config.json"
+
+    def load(self):
+        if not self.path.exists():
+            return Config()
+        raw = json.loads(self.path.read_text(encoding="utf-8"))
+        raw["probes"] = [ProbeSpec(**p) for p in raw.get("probes", [])]
+        cfg = Config(**raw)
+        # Hand-editing the JSON must invalidate stale setup approvals, not silently
+        # enable auto-auth against new URLs/selectors/probe endpoints.
+        if cfg.page_verified and cfg.page_signature != cfg.signature(page=True):
+            cfg.page_verified = cfg.enabled = False
+        if cfg.probes_verified and cfg.probe_signature != cfg.signature():
+            cfg.probes_verified = cfg.enabled = False
+        cfg.validate()
+        return cfg
+
+    def save(self, cfg: Config):
+        cfg.validate()
+        cfg.page_signature = cfg.signature(page=True) if cfg.page_verified else ""
+        cfg.probe_signature = cfg.signature() if cfg.probes_verified else ""
+        atomic_write(self.path, json.dumps(asdict(cfg), ensure_ascii=False, indent=2).encode("utf-8"))
+
+
+def default_data_dir():
+    return Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "InternetGuard"
