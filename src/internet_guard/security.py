@@ -58,7 +58,9 @@ def setup_logging(directory: Path):
 class CredentialVault:
     target = "InternetGuard/portal"
 
-    def __init__(self, *, backend=None):
+    def __init__(self, *, target=None, backend=None):
+        if target is not None:
+            self.target = target
         self._backend = backend  # injected only by offline tests
 
     def _api(self):
@@ -70,16 +72,24 @@ class CredentialVault:
         import win32timezone
         return win32cred
 
-    def get(self):
+    def _read(self):
         win32cred = self._api()
         data = win32cred.CredRead(self.target, win32cred.CRED_TYPE_GENERIC, 0)
-        blob = data["CredentialBlob"]
-        password = blob.decode("utf-16-le") if isinstance(blob, bytes) else blob
-        if not isinstance(data["UserName"], str) or not isinstance(password, str):
+        username, blob = data["UserName"], data["CredentialBlob"]
+        if not isinstance(username, str) or not isinstance(blob, (str, bytes)):
             raise TypeError("invalid_credential_data")
-        if not data["UserName"] or not password:
+        if not username or not blob:
             raise ValueError("empty_credentials")
-        return Credentials(data["UserName"], password)
+        return username, blob
+
+    def saved_username(self):
+        username, _ = self._read()
+        return username
+
+    def get(self):
+        username, blob = self._read()
+        password = blob.decode("utf-16-le") if isinstance(blob, bytes) else blob
+        return Credentials(username, password)
 
     def set(self, username, password):
         if not isinstance(username, str) or not isinstance(password, str):

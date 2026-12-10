@@ -284,3 +284,206 @@ def test_corrupt_config_does_not_skip_recovery_worker(tmp_path, monkeypatch):
     app.run()
     app.thread.join(timeout=5)
     assert not app.thread.is_alive()
+
+
+def test_navigation_theme_toggle_and_timing_settings(tmp_path, monkeypatch):
+    if isolated_ui_case("test_navigation_theme_toggle_and_timing_settings", tmp_path):
+        return
+    import pystray
+    from internet_guard.app import DesktopApp
+    from internet_guard.config import Config, ConfigStore
+    from internet_guard.models import AuthCode, FormEvidence
+    from internet_guard.network import WindowsNetwork
+    from conftest import FakeNetwork
+    original = tkinter.Tk.__init__
+    def hidden(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        self.withdraw()
+    monkeypatch.setattr(tkinter.Tk, "__init__", hidden)
+    class Icon:
+        def __init__(self, *_args, **_kwargs):
+            pass
+        def run_detached(self):
+            pass
+        def stop(self):
+            pass
+        def notify(self, *_args):
+            pass
+    monkeypatch.setattr(pystray, "Icon", Icon)
+    monkeypatch.setattr(WindowsNetwork, "snapshot", lambda self, cfg: FakeNetwork().snapshot(cfg))
+
+    data_dir = tmp_path / "nav-ui"
+    store = ConfigStore(data_dir)
+    store.save(Config(interface_guid="test-guid", ssid="fixture-wifi", page_verified=True))
+
+    app = DesktopApp(data_dir)
+    app.reports.save(FormEvidence(True, AuthCode.READY, ({"trusted_frame": True, "frame_path": "/login"},)),
+                     outcome="ready", duration=1.5)
+    errors = []
+    monkeypatch.setattr(app, "error", errors.append)
+    try:
+        for page in ("portal", "security", "reports", "overview"):
+            app.ui.switch_page(page)
+            app.root.update_idletasks()
+            assert app.ui.active_page == page
+            if page == "reports":
+                assert app.ui.selected_report_path is not None
+
+        initial_dark = app.binder.palette.is_dark
+        app.toggle_theme()
+        app.root.update_idletasks()
+        assert app.binder.palette.is_dark != initial_dark
+        app.toggle_theme()
+        assert app.binder.palette.is_dark == initial_dark
+
+        app.interval_var.set("20")
+        app.threshold_var.set("4")
+        app.clash_path_var.set(str(tmp_path / "custom-clash.yaml"))
+        app.save_settings()
+        assert not errors
+        assert app.config.interval == 20.0
+        assert app.config.failure_threshold == 4
+        assert app.config.page_verified  # timing/clash changes keep page approval
+
+        app.interval_var.set("1")  # below minimum 5s
+        app.save_settings()
+        assert errors == ["invalid_timing"]
+    finally:
+        app.root.after(100, lambda: app.loop.call_soon_threadsafe(app.guard.stop))
+        app.run()
+        app.thread.join(timeout=5)
+    assert not app.thread.is_alive()
+
+
+def test_wired_setup_switches_window_and_tray_to_the_same_guard(tmp_path, monkeypatch):
+    if isolated_ui_case("test_wired_setup_switches_window_and_tray_to_the_same_guard", tmp_path):
+        return
+    import pystray
+    from tkinter import messagebox
+    from internet_guard import app as desktop
+    from internet_guard.config import Config, ConfigStore
+    from internet_guard.models import Credentials, ProbeBatch, ProbeKind, ProbeResult, State
+    from internet_guard.network import WindowsNetwork
+    from internet_guard.probes import Connectivity
+    from internet_guard.security import CredentialVault
+    from internet_guard.srun import SessionStatus, SrunEvidence
+    from internet_guard.srun_guard import BoundWiredNetwork, SrunBinding
+    from conftest import FakeNetwork
+    from test_srun_guard import NativeWired
+
+    original = tkinter.Tk.__init__
+
+    def hidden(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        self.withdraw()
+
+    monkeypatch.setattr(tkinter.Tk, "__init__", hidden)
+
+    class Icon:
+        def __init__(self, *_args, menu, **_kwargs):
+            self.menu = {item.text: item for item in menu}
+
+        def run_detached(self):
+            pass
+
+        def stop(self):
+            pass
+
+        def notify(self, *_args):
+            pass
+
+    monkeypatch.setattr(pystray, "Icon", Icon)
+    native = NativeWired()
+    monkeypatch.setattr(WindowsNetwork, "snapshot", lambda *_: FakeNetwork().current)
+    monkeypatch.setattr(WindowsNetwork, "ethernet", lambda _: native.ethernet())
+    monkeypatch.setattr(WindowsNetwork, "route_index", lambda _, host: native.route_index(host))
+    monkeypatch.setattr(WindowsNetwork, "gateway_fingerprint", lambda _, index, ip: native.gateway_fingerprint(index, ip))
+
+    async def connected(*_args, **_kwargs):
+        return ProbeBatch((ProbeResult(ProbeKind.ONLINE),))
+
+    async def captured(*_args, **_kwargs):
+        return SrunEvidence(SessionStatus.LOGIN_REQUIRED)
+
+    monkeypatch.setattr(Connectivity, "check", connected)
+    monkeypatch.setattr(desktop, "capture_page", captured)
+    credentials = {}
+    monkeypatch.setattr(CredentialVault, "set", lambda self, user, password: credentials.update(
+        {self.target: (user, password)}))
+    monkeypatch.setattr(CredentialVault, "get", lambda self: Credentials(*credentials[self.target]))
+    monkeypatch.setattr(CredentialVault, "saved_username", lambda self: credentials[self.target][0])
+    monkeypatch.setattr(messagebox, "askyesno", lambda *_args, **_kwargs: True)
+    credentials[CredentialVault.target] = ("wifi-fixture", "wifi-secret")
+
+    directory = tmp_path / "wired-ui"
+    store = ConfigStore(directory)
+    store.save(Config(enabled=True, interface_guid="test-guid", ssid="fixture-wifi",
+                      page_verified=True, probes_verified=True))
+    app = desktop.DesktopApp(directory)
+    errors = []
+    monkeypatch.setattr(app, "error", errors.append)
+
+    def pump(condition):
+        deadline = time.monotonic() + 8
+        while not condition() and time.monotonic() < deadline:
+            app.root.update()
+            time.sleep(0.01)
+        assert condition()
+
+    def tray(label):
+        app.icon.menu[label](app.icon)
+
+    try:
+        pump(lambda: app.last_guard_status and app.last_guard_status.state == State.ONLINE)
+        app.ui.switch_page("wired")
+        assert app.ui.wired_start_btn.cget("state") == "disabled"
+        app.ui.wired_bind_btn.invoke()
+        pump(lambda: app.wired_binding is not None)
+        assert app.config.enabled and app.active_mode == "wifi"
+        assert list(app.reports.directory.glob("srun-inspection-*.json"))
+
+        app.wired_username.set("wired-fixture")
+        app.wired_password.set("wired-secret")
+        app.ui.wired_start_btn.invoke()
+        pump(lambda: not app._switching and app.last_guard_status and app.last_guard_status.state == State.ONLINE)
+        assert app.active_mode == "wired"
+        assert isinstance(app.guard.network, BoundWiredNetwork)
+        assert app.guard.vault.target != CredentialVault.target
+        assert not store.load().enabled and SrunBinding.load(directory).enabled
+        assert app.wired_password.get() == "" and credentials[app.guard.vault.target] == ("wired-fixture", "wired-secret")
+        account_text = app.ui.wired_account_label.cget("text")
+        assert "wired-fixture" in account_text and "密码已保存" in account_text and "wired-secret" not in account_text
+        assert not app.ui.wired_inputs.winfo_manager()
+        assert "wired-secret" not in (directory / "srun-binding.json").read_text(encoding="utf-8")
+
+        app.root.tk.call(app.root.protocol("WM_DELETE_WINDOW"))
+        assert app.root.state() == "withdrawn" and app.guard.config.enabled
+        tray("暂停守护")
+        pump(lambda: app.last_guard_status.state == State.PAUSED)
+        assert not SrunBinding.load(directory).enabled and SrunBinding.load(directory).selected
+        tray("恢复守护 / 清除人工处理状态")
+        pump(lambda: app.last_guard_status.state == State.ONLINE)
+        assert SrunBinding.load(directory).enabled and app.active_mode == "wired"
+
+        app.ui.wired_account_picker.set("更换账号或密码")
+        app.ui._select_wired_account(None)
+        pump(lambda: app.last_guard_status.state == State.PAUSED)
+        assert app.wired_username.get() == "wired-fixture" and not app.wired_password.get()
+        assert app.ui.wired_password_entry.cget("show") == "●" and app.ui.wired_inputs.winfo_manager()
+        app.wired_password.set("new-fixture-secret")
+        app.ui.wired_start_btn.invoke()
+        pump(lambda: not app._switching and app.last_guard_status and app.last_guard_status.state == State.ONLINE)
+        assert credentials[app.guard.vault.target] == ("wired-fixture", "new-fixture-secret")
+        assert not app.wired_password.get() and not app.ui.wired_inputs.winfo_manager()
+
+        app.resume_wifi()
+        pump(lambda: not app._switching and app.last_guard_status and app.last_guard_status.state == State.ONLINE)
+        assert app.active_mode == "wifi" and app.guard.network is app.network
+        persisted = SrunBinding.load(directory)
+        assert store.load().enabled and not persisted.enabled and not persisted.selected
+        assert not errors
+    finally:
+        app.quit()
+        app.run()
+        app.thread.join(timeout=5)
+    assert not app.thread.is_alive() and not store.load().enabled

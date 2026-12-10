@@ -1,9 +1,13 @@
-"""Read-only Windows adapter/WLAN inspection. Never reconnects or changes routes."""
+"""Read-only Windows adapter inspection."""
 import ctypes as c
+import hashlib
 import socket
+import struct
 import sys
 import uuid
 from ctypes import wintypes as w
+from dataclasses import dataclass
+from enum import IntEnum, IntFlag
 
 from .models import NetworkSnapshot
 
@@ -44,6 +48,71 @@ class GUID(c.Structure):
         return str(uuid.UUID(bytes_le=c.string_at(c.byref(self), 16)))
 
 
+class InterfaceType(IntEnum):
+    ETHERNET = 6
+    WIFI = 71
+
+
+class InterfaceFlag(IntFlag):
+    HARDWARE = 0x01
+    NOT_MEDIA_CONNECTED = 0x10
+
+
+class PhysicalMedium(IntEnum):
+    UNSPECIFIED = 0
+    ETHERNET = 14
+
+
+class MediaState(IntEnum):
+    CONNECTED = 1
+    DISCONNECTED = 2
+
+
+class InterfaceRow(c.Structure):
+    """Windows SDK MIB_IF_ROW2 layout, including the native statistics tail."""
+
+    _fields_ = [
+        ("luid", c.c_uint64), ("index", w.ULONG), ("guid", GUID),
+        ("alias", w.WCHAR * 257), ("description", w.WCHAR * 257),
+        ("physical_address_length", w.ULONG), ("physical_address", w.BYTE * 32),
+        ("permanent_physical_address", w.BYTE * 32), ("mtu", w.ULONG),
+        ("type", w.ULONG), ("tunnel_type", w.ULONG), ("media_type", w.ULONG),
+        ("physical_medium", w.ULONG), ("access_type", w.ULONG), ("direction_type", w.ULONG),
+        ("flags", w.BYTE), ("oper_status", w.ULONG), ("admin_status", w.ULONG),
+        ("media_state", w.ULONG), ("network_guid", GUID), ("connection_type", w.ULONG),
+        ("transmit_speed", c.c_uint64), ("receive_speed", c.c_uint64),
+        ("in_octets", c.c_uint64), ("in_unicast_packets", c.c_uint64),
+        ("in_nonunicast_packets", c.c_uint64), ("in_discards", c.c_uint64),
+        ("in_errors", c.c_uint64), ("in_unknown_protocols", c.c_uint64),
+        ("in_unicast_octets", c.c_uint64), ("in_multicast_octets", c.c_uint64),
+        ("in_broadcast_octets", c.c_uint64), ("out_octets", c.c_uint64),
+        ("out_unicast_packets", c.c_uint64), ("out_nonunicast_packets", c.c_uint64),
+        ("out_discards", c.c_uint64), ("out_errors", c.c_uint64),
+        ("out_unicast_octets", c.c_uint64), ("out_multicast_octets", c.c_uint64),
+        ("out_broadcast_octets", c.c_uint64), ("out_queue_length", c.c_uint64),
+    ]
+
+
+class InterfaceTable(c.Structure):
+    _fields_ = [("count", w.ULONG), ("rows", InterfaceRow * 1)]
+
+
+@dataclass(frozen=True)
+class EthernetAdapter:
+    guid: str
+    alias: str
+    index: int
+    status: str
+    ipv4: str
+    gateway: str
+
+
+@dataclass(frozen=True)
+class EthernetDiagnostics:
+    adapters: tuple[EthernetAdapter, ...] = ()
+    error: str = ""
+
+
 class WlanInfo(c.Structure):
     _fields_ = [("guid", GUID), ("description", w.WCHAR * 256), ("state", w.DWORD)]
 
@@ -75,7 +144,137 @@ def _addresses(node):
     return tuple(values)
 
 
+def _ipv4_adapters(api):
+    size = w.ULONG(16384)
+    for _ in range(3):
+        buf = c.create_string_buffer(size.value)
+        result = api.GetAdaptersAddresses(socket.AF_INET, 0x80, None, buf, c.byref(size))
+        if result == 0:
+            break
+        if result == 232:  # ERROR_NO_DATA: there may still be link-layer interfaces.
+            return
+        if result != 111:  # ERROR_BUFFER_OVERFLOW
+            raise OSError(result)
+    else:
+        raise OSError("adapters_buffer")
+    node = c.cast(buf, c.POINTER(Adapter))
+    while node:
+        adapter = node.contents
+        yield adapter
+        node = adapter.next
+
+
+def _interface_rows(api):
+    table = c.POINTER(InterfaceTable)()
+    result = api.GetIfTable2(c.byref(table))
+    if result != 0 or not table:
+        raise OSError(result)
+    try:
+        base = c.addressof(table.contents) + InterfaceTable.rows.offset
+        for offset in range(table.contents.count):
+            yield InterfaceRow.from_address(base + offset * c.sizeof(InterfaceRow))
+    finally:
+        api.FreeMibTable(table)
+
+
+def _ethernet_status(row, addresses, gateways):
+    if row.admin_status == 2:  # NET_IF_ADMIN_STATUS_DOWN
+        return "disabled"
+    if row.media_state == MediaState.DISCONNECTED or row.flags & InterfaceFlag.NOT_MEDIA_CONNECTED:
+        return "disconnected"
+    if row.media_state != MediaState.CONNECTED or row.oper_status != 1:  # IfOperStatusUp
+        return "link_unavailable"
+    if not addresses:
+        return "waiting_for_ipv4"
+    if not gateways:
+        return "waiting_for_gateway"
+    return "link_ready"
+
+
+def _best_ipv4_interface(api, address):
+    route_index = w.DWORD()
+    destination = c.create_string_buffer(16)
+    destination[0:2] = socket.AF_INET.to_bytes(2, "little")
+    destination[4:8] = socket.inet_aton(address)
+    if api.GetBestInterfaceEx(destination, c.byref(route_index)) != 0:
+        return 0
+    return route_index.value
+
+
+def _gateway_fingerprint(api, index, address):
+    """Read the IPv4 neighbor table using the MIB_IPNETROW layout."""
+    gateway = socket.inet_aton(address)
+    gateway_index = int.from_bytes(gateway, "little")
+    size = w.ULONG()
+    if api.GetIpNetTable(None, c.byref(size), False) != 122:  # ERROR_INSUFFICIENT_BUFFER
+        return ""
+    for _ in range(3):
+        data = c.create_string_buffer(size.value)
+        result = api.GetIpNetTable(data, c.byref(size), False)
+        if result == 0:
+            break
+        if result != 122:
+            return ""
+    else:
+        return ""
+    row = struct.Struct("<II8sII")
+    count, = struct.unpack_from("<I", data)
+    for offset in range(count):
+        interface, length, mac, ipv4, kind = row.unpack_from(data, 4 + offset * row.size)
+        if interface == index and ipv4 == gateway_index and length == 6 and kind in (3, 4) and any(mac[:length]):
+            return hashlib.sha256(gateway + mac[:length]).hexdigest()
+    return ""
+
+
 class WindowsNetwork:
+    def route_index(self, address):
+        if sys.platform != "win32":
+            return 0
+        try:
+            return _best_ipv4_interface(c.WinDLL("iphlpapi", use_last_error=True), address)
+        except OSError:
+            return 0
+
+    def gateway_fingerprint(self, index, address):
+        if sys.platform != "win32" or not address:
+            return ""
+        try:
+            return _gateway_fingerprint(c.WinDLL("iphlpapi", use_last_error=True), index, address)
+        except (OSError, struct.error):
+            return ""
+
+    def ethernet(self):
+        if sys.platform != "win32":
+            return EthernetDiagnostics(error="windows_required")
+        try:
+            ip = c.WinDLL("iphlpapi", use_last_error=True)
+            return self._ethernet(ip)
+        except Exception:
+            return EthernetDiagnostics(error="ethernet_inspection_unavailable")
+
+    def _ethernet(self, ip):
+        addressing = {
+            (adapter.index, adapter.name.decode("ascii").strip("{}").lower()): (
+                tuple(ipv4 for ipv4 in _addresses(adapter.unicast)
+                      if ipv4 != "0.0.0.0" and not ipv4.startswith("169.254.")),
+                tuple(gateway for gateway in _addresses(adapter.gateway) if gateway != "0.0.0.0"),
+            )
+            for adapter in _ipv4_adapters(ip)
+            if adapter.type == InterfaceType.ETHERNET
+        }
+        adapters = []
+        for row in _interface_rows(ip):
+            if (row.type != InterfaceType.ETHERNET or not row.flags & InterfaceFlag.HARDWARE
+                    or row.physical_medium not in (PhysicalMedium.ETHERNET, PhysicalMedium.UNSPECIFIED)):
+                continue
+            guid = row.guid.text()
+            addresses, gateways = addressing.get((row.index, guid), ((), ()))
+            status = _ethernet_status(row, addresses, gateways)
+            adapters.append(EthernetAdapter(
+                guid, row.alias, row.index, status, next(iter(addresses), ""), next(iter(gateways), ""),
+            ))
+        return EthernetDiagnostics(tuple(adapters))
+
     def snapshot(self, config):
         if sys.platform != "win32":
             return NetworkSnapshot(error="windows_required")
@@ -86,41 +285,22 @@ class WindowsNetwork:
 
     def _snapshot(self, config):
         ip = c.WinDLL("iphlpapi", use_last_error=True)
-        size = w.ULONG(16384)
-        for _ in range(3):
-            buf = c.create_string_buffer(size.value)
-            result = ip.GetAdaptersAddresses(socket.AF_INET, 0x80, None, buf, c.byref(size))
-            if result == 0:
-                break
-            if result != 111:
-                raise OSError(result)
-        else:
-            raise OSError("adapters_buffer")
         adapters = []
-        node = c.cast(buf, c.POINTER(Adapter))
-        while node:
-            a = node.contents
+        for a in _ipv4_adapters(ip):
             guid = a.name.decode("ascii").strip("{}").lower()
-            # Only a physical 802.11 adapter is eligible, not an Ethernet/TUN VPN.
-            if a.type == 71 and (guid == config.interface_guid.lower() if config.interface_guid
-                                else a.friendly_name == config.interface_alias):
+            if a.type == InterfaceType.WIFI and (guid == config.interface_guid.lower() if config.interface_guid
+                                                else a.friendly_name == config.interface_alias):
                 adapters.append((guid, a.friendly_name, a.status, a.index,
                                  _addresses(a.unicast), _addresses(a.gateway), _addresses(a.dns)))
-            node = a.next
         if len(adapters) != 1:
             return NetworkSnapshot(error="target_adapter_not_unique")
         guid, alias, status, index, addresses, gateways, dns = adapters[0]
         ssid, wlan_error = self._ssid(guid)
         address = next((x for x in addresses if not x.startswith("169.254.")), "")
-        route_index = w.DWORD()
-        destination = c.create_string_buffer(16)
-        destination[0:2] = socket.AF_INET.to_bytes(2, "little")
         from urllib.parse import urlsplit
-        destination[4:8] = socket.inet_aton(urlsplit(config.portal_origin).hostname)
-        if ip.GetBestInterfaceEx(destination, c.byref(route_index)) != 0:
-            route_index.value = 0
+        route_index = _best_ipv4_interface(ip, urlsplit(config.portal_origin).hostname)
         return NetworkSnapshot(guid, alias, ssid, status == 1, address,
-                               gateways[0] if gateways else "", dns, index, route_index.value, wlan_error)
+                               gateways[0] if gateways else "", dns, index, route_index, wlan_error)
 
     def _ssid(self, wanted):
         api = c.WinDLL("wlanapi", use_last_error=True)

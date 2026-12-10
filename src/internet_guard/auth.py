@@ -24,7 +24,7 @@ class BrowserAuthenticator:
         self.lock = asyncio.Lock()
 
     @asynccontextmanager
-    async def _context(self, visible=False):
+    async def _context(self, visible=False, request_policy=None):
         from playwright.async_api import async_playwright
         os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(browser_path())
         env = {k: v for k, v in os.environ.items() if k.upper() not in
@@ -47,16 +47,32 @@ class BrowserAuthenticator:
                     pass
             context.on("request", observe_navigation)
             async def restrict(route):
-                if self.config.trusted(route.request.url):
-                    await route.continue_()
-                else:
-                    request = route.request
+                request = route.request
+                if not self.config.trusted(request.url):
                     if request.is_navigation_request() and request.frame.parent_frame is None:
                         # Track only the fact of leaving the trusted origin,
                         # not the destination/session URL. Still block it.
                         context._guard_navigation_away = True
                     await route.abort()
+                elif request_policy is None:
+                    await route.continue_()
+                elif not await request_policy(request):
+                    await route.abort()
+                else:
+                    try:
+                        response = await route.fetch(max_redirects=0, timeout=5000)
+                    except Exception:
+                        await route.abort()
+                        return
+                    # Browser route interceptors do not inspect every redirect hop.
+                    # Scoped portal flows allow same-origin script navigation.
+                    if 300 <= response.status < 400:
+                        await route.abort()
+                    else:
+                        await route.fulfill(response=response)
             await context.route("**/*", restrict)
+            if request_policy is not None:
+                await context.route_web_socket("**/*", lambda websocket: websocket.close())
             context.set_default_timeout(4000)
             try:
                 yield context

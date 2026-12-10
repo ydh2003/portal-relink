@@ -49,6 +49,14 @@ class Guard:
             self.next_attempt = 0
         self.wake.set()
 
+    def use_profile(self, config, network, probes, auth, vault):
+        """Replace the active profile while the owner holds busy."""
+        self.network, self.probes, self.auth, self.vault = network, probes, auth, vault
+        self.observed_identity = self.last_network = self.last_tick_time = None
+        self.retry = 0
+        self.status_emitted = False
+        self.update(config, clear_block=True)
+
     async def _network(self):
         snapshot = await asyncio.to_thread(self.network.snapshot, self.config)
         self.last_network = snapshot
@@ -87,6 +95,24 @@ class Guard:
             return False
         await self._guarded(self.sleep(self.config.verify_delay), snapshot)
         return (await self._guarded(self.probes.check(snapshot, proxy=proxy), snapshot)).online
+
+    async def _recheck_pending_login(self, snapshot):
+        try:
+            if await self._verify(snapshot):
+                self.blocked = ""
+                self.failures = self.retry = 0
+                self.next_attempt = 0
+                self.emit(State.ONLINE)
+                return
+            evidence = await self._guarded(self.auth.inspect(self.config.entry_url), snapshot)
+        except NetworkChanged:
+            self.emit(State.WAIT_NETWORK, "network_changed_or_paused")
+            return
+        if evidence.code == AuthCode.SESSION_ACTIVE:
+            self.blocked = ""
+            self._backoff("portal_session_active")
+        else:
+            self.emit(State.USER_ACTION, self.blocked)
 
     def _backoff(self, reason):
         seconds = (15, 30, 60, 120, 300)[min(self.retry, 4)]
@@ -134,6 +160,9 @@ class Guard:
                 adjusted |= await self.coordinator.disable_tun()
                 await self._guarded(self.sleep(2), snapshot)
                 entry, evidence = await inspect_fresh()
+        if evidence.code == AuthCode.SESSION_ACTIVE:
+            self.emit(State.VERIFYING)
+            return evidence.code, await self._verify(snapshot), adjusted
         if not evidence.ready:
             return evidence.code, False, adjusted
         current = await self._network()
@@ -159,7 +188,7 @@ class Guard:
         self.emit(State.AUTHENTICATING)
         code = await self._guarded(self.auth.authenticate(credentials, entry), snapshot)
         del credentials
-        if code == AuthCode.SUBMITTED:
+        if code in (AuthCode.SUBMITTED, AuthCode.SESSION_ACTIVE, AuthCode.LOGIN_UNCONFIRMED):
             self.emit(State.VERIFYING)
             return code, await self._verify(snapshot), adjusted
         return code, False, adjusted
@@ -198,7 +227,8 @@ class Guard:
         if self.blocked:
             self.emit(State.USER_ACTION, self.blocked)
             return
-        if code in (AuthCode.CAPTCHA, AuthCode.CREDENTIAL_ERROR, AuthCode.ACCOUNT_RESTRICTED, AuthCode.PAGE_CHANGED):
+        if code in (AuthCode.CAPTCHA, AuthCode.CREDENTIAL_ERROR, AuthCode.ACCOUNT_RESTRICTED,
+                    AuthCode.PAGE_CHANGED):
             self.blocked = code.value
             self.emit(State.USER_ACTION, self.blocked)
             return
@@ -225,6 +255,11 @@ class Guard:
                 self.emit(State.PROXY_FAULT, self.blocked)
                 return
             self.emit(State.ONLINE)
+        elif code == AuthCode.SESSION_ACTIVE:
+            self._backoff("portal_session_active")
+        elif code == AuthCode.LOGIN_UNCONFIRMED:
+            self.blocked = code.value
+            self.emit(State.USER_ACTION, self.blocked)
         else:
             self._backoff("authentication_or_connectivity_failed")
 
@@ -248,7 +283,8 @@ class Guard:
                 self.failures = 0
                 self.emit(State.PAUSED)
                 return
-            if self.blocked:
+            pending_login = self.blocked == AuthCode.LOGIN_UNCONFIRMED
+            if self.blocked and not pending_login:
                 self.emit(State.PROXY_FAULT if self.blocked in ("proxy_health_failed", "clash_unavailable_after_restore")
                           else State.USER_ACTION, self.blocked)
                 return
@@ -259,6 +295,9 @@ class Guard:
             if not snapshot.connected or not snapshot.ipv4 or not snapshot.gateway:
                 self.failures = 0
                 self.emit(State.WAIT_NETWORK)
+                return
+            if pending_login:
+                await self._recheck_pending_login(snapshot)
                 return
             batch = await self.probes.check(snapshot)
             if batch.online:
@@ -285,11 +324,11 @@ class Guard:
         try:
             while not self.stop_event.is_set():
                 started = self.clock()
+                self.wake.clear()
                 try:
                     await self.tick()
                 except Exception:
                     self.emit(State.USER_ACTION, "local_guard_error")
-                self.wake.clear()
                 delay = max(0.1, self.config.interval - (self.clock() - started))
                 try:
                     await asyncio.wait_for(self.wake.wait(), delay)

@@ -38,6 +38,7 @@ def test_vault_writes_text_reads_utf16_and_preserves_password(password):
     assert api.data[vault.target]["UserName"] == "fake-user"
     assert api.data[vault.target]["Persist"] == api.CRED_PERSIST_LOCAL_MACHINE
     assert isinstance(api.data[vault.target]["CredentialBlob"], bytes)
+    assert vault.saved_username() == "fake-user"
     credentials = vault.get()
     assert credentials == Credentials("fake-user", password)
     assert password not in repr(credentials)
@@ -129,10 +130,15 @@ def test_missing_saved_credentials_cannot_enable_guard():
     errors, writes = [], []
     def missing():
         raise WindowsFailure(1168)
-    app = SimpleNamespace(candidate=lambda: cfg, vault=SimpleNamespace(get=missing),
-                          store=SimpleNamespace(save=writes.append), error=errors.append,
-                          dispatch_config=lambda *_: pytest.fail("guard must not be enabled"))
-    DesktopApp.resume(app)
+    app = DesktopApp.__new__(DesktopApp)
+    app.active_mode = "wifi"
+    app._switching = app.verify_running = app._stopping = False
+    app.candidate = lambda: cfg
+    app.vault = SimpleNamespace(get=missing)
+    app.store = SimpleNamespace(save=writes.append)
+    app.error = errors.append
+    app.dispatch_config = lambda *_: pytest.fail("guard must not be enabled")
+    app.resume()
     assert errors == ["credential_not_saved"] and not writes
 
 

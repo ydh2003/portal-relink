@@ -26,6 +26,39 @@ async def test_direct_auth_does_not_modify_proxy(cfg, recovery):
     assert not recovery.system.writes
 
 
+async def test_unconfirmed_page_checks_internet_before_asking_for_help(cfg, recovery):
+    probes = FakeProbes([ProbeKind.CAPTIVE, ProbeKind.ONLINE, ProbeKind.ONLINE])
+    auth = FakeAuth(code=AuthCode.LOGIN_UNCONFIRMED)
+    guard = create(cfg, recovery, probes, auth)
+    await guard.tick()
+    assert guard.status.state == State.ONLINE and not guard.blocked
+    assert auth.submissions == 1
+
+
+async def test_pending_confirmation_recovers_on_later_probes_without_resubmitting(cfg, recovery):
+    probes = FakeProbes()
+    auth = FakeAuth(code=AuthCode.LOGIN_UNCONFIRMED)
+    guard = create(cfg, recovery, probes, auth)
+    await guard.tick()
+    assert guard.status.state == State.USER_ACTION and guard.blocked == AuthCode.LOGIN_UNCONFIRMED
+    await guard.tick()
+    assert guard.status.state == State.USER_ACTION and auth.submissions == 1
+    probes.kinds = [ProbeKind.ONLINE]
+    await guard.tick()
+    assert guard.status.state == State.ONLINE and not guard.blocked
+    assert auth.submissions == 1
+
+
+async def test_pending_confirmation_distinguishes_portal_session_from_internet(cfg, recovery):
+    auth = FakeAuth(code=AuthCode.LOGIN_UNCONFIRMED)
+    guard = create(cfg, recovery, auth=auth)
+    await guard.tick()
+    auth.inspections = [FormEvidence(False, AuthCode.SESSION_ACTIVE)]
+    await guard.tick()
+    assert guard.status.state == State.BACKOFF and guard.status.reason == "portal_session_active"
+    assert not guard.blocked and auth.submissions == 1
+
+
 async def test_auth_discovers_again_before_submission(cfg, recovery):
     probes = FakeProbes([ProbeKind.CAPTIVE, ProbeKind.ONLINE])
     seen, submitted = [], []

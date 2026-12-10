@@ -17,7 +17,8 @@ def diagnostics(config):
     from .clash import ClashClient
     from .network import WindowsNetwork
     from .system_proxy import WinInetProxy
-    snapshot = WindowsNetwork().snapshot(config)
+    network = WindowsNetwork()
+    snapshot = network.snapshot(config)
     clash = ClashClient(config.clash_config_path).read()
     try:
         proxy = WinInetProxy().read()
@@ -26,7 +27,8 @@ def diagnostics(config):
         proxy_status = {"error": "proxy_read_unavailable"}
     return {"version": __version__, "auto_auth_enabled": config.enabled,
             "page_verified": config.page_verified, "probes_verified": config.probes_verified,
-            "network": dataclasses.asdict(snapshot), "system_proxy": proxy_status,
+            "network": dataclasses.asdict(snapshot), "ethernet": dataclasses.asdict(network.ethernet()),
+            "system_proxy": proxy_status,
             "clash": {"available": clash.available, "tun_enabled": clash.tun_enabled, "mode": clash.mode,
                       "instance_verified": bool(clash.identity)},
             "proxy_environment_present": [k for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")
@@ -36,14 +38,21 @@ def diagnostics(config):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Offline Windows network guardian")
-    parser.add_argument("command", choices=("run", "diagnose", "inspect", "smoke"), nargs="?", default="run")
+    parser.add_argument("command", choices=("run", "diagnose", "inspect", "inspect-srun", "srun-setup",
+                                           "srun-watch", "smoke"),
+                        nargs="?", default="run")
     parser.add_argument("--data-dir", type=Path, default=default_data_dir())
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--srun-portal", metavar="URL", help="Explicit wired SRun portal URL")
     args = parser.parse_args(argv)
+    if args.srun_portal is not None and args.command not in ("diagnose", "inspect-srun", "srun-setup"):
+        parser.error("--srun-portal requires diagnose, inspect-srun or srun-setup")
+    if args.command in ("inspect-srun", "srun-setup") and not args.srun_portal:
+        parser.error(f"{args.command} requires --srun-portal")
     if sys.platform != "win32":
         parser.error("Windows is required")
     try:
-        if args.command == "run":
+        if args.command in ("run", "srun-setup", "srun-watch"):
             kernel = ctypes.WinDLL("kernel32", use_last_error=True)
             kernel.CreateMutexW.restype = ctypes.c_void_p
             kernel.CreateMutexW.argtypes = (ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p)
@@ -60,14 +69,35 @@ def main(argv=None):
                 ctypes.windll.user32.MessageBoxW(None, "Internet Guard 已经在运行。请从任务栏右下角的托盘菜单退出旧程序，再启动此版本。\n关闭设置窗口只会隐藏，不会退出。", "Internet Guard", 0x40)
                 return 0
             try:
+                if args.command == "srun-setup":
+                    from .srun_guard import configure
+                    return configure(args.data_dir, args.srun_portal)
+                if args.command == "srun-watch":
+                    from .srun_guard import watch
+                    return watch(args.data_dir)
                 from .app import DesktopApp
                 DesktopApp(args.data_dir).run()
             finally:
                 kernel.CloseHandle(handle)
             return 0
+        if args.command == "inspect-srun":
+            from .reports import ReportStore, make_srun_report
+            from .srun import capture_page
+            evidence = asyncio.run(capture_page(args.srun_portal))
+            if args.output:
+                result = make_srun_report(evidence)
+                atomic_write(args.output, json.dumps(result, ensure_ascii=False, indent=2).encode("utf-8"))
+                path = args.output.resolve()
+            else:
+                path = ReportStore(args.data_dir / "reports").save_srun(evidence)
+            print(f"Status: {evidence.status.value}\nReport: {path}")
+            return 0
         config = ConfigStore(args.data_dir).load()
         if args.command == "diagnose":
             result = diagnostics(config)
+            if args.srun_portal is not None:
+                from .srun import inspect_session
+                result["srun"] = {"status": asyncio.run(inspect_session(args.srun_portal))}
         elif args.command == "inspect":
             from .auth import BrowserAuthenticator
             from .entry import inspect_current_login

@@ -77,6 +77,8 @@ class ProbeBatch:
 
 class AuthCode(StrEnum):
     READY = "ready"
+    SESSION_ACTIVE = "session_active"
+    LOGIN_UNCONFIRMED = "login_unconfirmed"
     SUBMITTED = "submitted"
     CAPTCHA = "captcha"
     CREDENTIAL_ERROR = "credential_error"
@@ -110,9 +112,13 @@ REASONS = {
     "wlan_identity_unavailable": "无法读取 Wi-Fi 身份，请检查 Windows Wi-Fi / 位置权限。",
     "wlan_access_denied": "Wi-Fi 查询权限受限；不会静默提权。",
     "target_adapter_not_unique": "未找到唯一匹配的物理 Wi-Fi 网卡。",
+    "wired_adapter_not_found": "未找到已绑定的有线网卡。",
+    "ethernet_inspection_unavailable": "无法读取物理有线网卡状态。",
     "consecutive_probe_failure": "探测失败，尚未达到重登阈值。",
     "retry_delay": "正在按退避间隔等待重试。",
     "authentication_or_connectivity_failed": "认证或外网验证未成功，将限速重试。",
+    "portal_session_active": "校园网会话仍有效，外网探测暂未恢复。",
+    "login_unconfirmed": "暂未确认登录结果。守护将继续检查会话和外网状态。",
     "untrusted_redirect": "跳转到不可信认证地址，已停止提交凭据。",
     "local_guard_error": "本地守护异常，请查看诊断和日志。",
     "invalid_saved_configuration": "保存的配置无效，已关闭自动认证；请检查 config.json。",

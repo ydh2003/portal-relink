@@ -20,18 +20,21 @@ from .security import protect_directory
 _WORDS = frozenset("user username userid usernumber account loginname name phone mobile tel email "
     "password passwd pwd pass captcha code verify verification validation auth authentication "
     "login signin sign in submit button btn input field text txt box form portal cas sso "
-    "remember me checkbox radio reset cancel confirm next continue security number id "
+    "remember me checkbox radio reset cancel confirm next continue security number id logout self service "
     "loginbutton loginbtn loginform usernameinput passwordinput captcha_code".split())
 _LABELS = frozenset(("立即登录", "登录", "登陆", "确认登录", "账号", "帐号", "用户名", "用户账号", "手机号码",
     "手机号", "密码", "验证码", "请输入账号", "请输入帐号", "请输入用户名", "请输入手机号码", "请输入手机号",
     "请输入密码", "请输入登录密码", "请输入验证码", "请输入您的账号", "请输入您的密码", "记住密码",
-    "自动登录", "取消", "确认", "下一步", "login", "log in", "sign in", "username", "password", "submit"))
+    "自动登录", "取消", "确认", "下一步", "校园网登录", "电信登录", "自助服务", "注销",
+    "login", "log in", "sign in", "username", "password", "submit"))
 _ROUTES = frozenset(("portal", "entry", "pc", "mobile", "authenticate", "cas-sso", "cas", "sso", "login",
-    "logout", "terminalLoad", "self", "index", "index.html", "index.jsp", "auth", "connected", "leave"))
+    "logout", "terminalLoad", "self", "index", "index.html", "index.jsp", "auth", "connected", "leave",
+    "srun_portal_pc", "srun_portal_success"))
 _TYPES = frozenset(("text", "password", "tel", "email", "number", "submit", "button", "reset", "checkbox", "radio"))
 _OUTCOMES = frozenset(code.value for code in AuthCode) | {
     "timeout", "inspection_error", "settings_changed", "restore_pending", "configuration_save_failed"}
 _REPORT_NAME = re.compile(r"inspection-\d{8}T\d{12}Z-[0-9a-f]{12}\.json\Z")
+_SRUN_REPORT_NAME = re.compile(r"srun-inspection-\d{8}T\d{12}Z-[0-9a-f]{12}\.json\Z")
 MAX_REPORT_BYTES = 65536
 
 
@@ -129,6 +132,17 @@ def make_report(evidence=None, *, outcome=None, duration=0):
         "privacy": "No field values, cookies, session URLs, screenshots, page HTML, credentials or control secrets. Unknown labels/identifiers/routes are omitted."}
 
 
+def make_srun_report(evidence):
+    return {
+        "schema": 1, "app_version": __version__,
+        "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "check": "wired_srun_page_without_submission",
+        "status": evidence.status.value,
+        "credentials_submitted": False,
+        "structure": sanitize_structure(evidence.structure),
+    }
+
+
 class ReportStore:
     def __init__(self, directory: Path):
         self.directory = directory
@@ -138,6 +152,12 @@ class ReportStore:
 
     def save(self, evidence=None, *, outcome=None, duration=0):
         report = make_report(evidence, outcome=outcome, duration=duration)
+        return self._save(report, "inspection", _REPORT_NAME)
+
+    def save_srun(self, evidence):
+        return self._save(make_srun_report(evidence), "srun-inspection", _SRUN_REPORT_NAME)
+
+    def _save(self, report, prefix, pattern):
         report["structure_truncated"] = False
         encoded = json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8")
         while len(encoded) > MAX_REPORT_BYTES and report["structure"]:
@@ -146,15 +166,15 @@ class ReportStore:
             encoded = json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8")
         self.ensure_directory()
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-        path = self.directory / f"inspection-{stamp}-{uuid.uuid4().hex[:12]}.json"
+        path = self.directory / f"{prefix}-{stamp}-{uuid.uuid4().hex[:12]}.json"
         atomic_write(path, encoded)
-        self._prune(path)
+        self._prune(path, pattern)
         return path
 
-    def _prune(self, current):
+    def _prune(self, current, pattern):
         # Delete only this program's strictly named reports, never arbitrary files.
         try:
-            paths = sorted((p for p in self.directory.iterdir() if p.is_file() and _REPORT_NAME.fullmatch(p.name)), reverse=True)
+            paths = sorted((p for p in self.directory.iterdir() if p.is_file() and pattern.fullmatch(p.name)), reverse=True)
             cutoff = time.time() - 7 * 86400
             for index, path in enumerate(paths):
                 if path != current and (index >= 50 or path.stat().st_mtime < cutoff):
