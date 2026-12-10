@@ -16,4 +16,7 @@ gui = EXE(pyz, a.scripts, [], exclude_binaries=True, name='InternetGuard',
     debug=False, bootloader_ignore_signals=False, strip=False, upx=False, console=False)
 cli = EXE(pyz, a.scripts, [], exclude_binaries=True, name='InternetGuard-cli',
     debug=False, bootloader_ignore_signals=False, strip=False, upx=False, console=True)
-bundle = COLLECT(gui, cli, a.binaries, a.datas, strip=False, upx=False, name='InternetGuard')
+worker = Analysis([str(root / 'update_launcher.py')], pathex=[str(root / 'src')], excludes=['pytest'])
+updater = EXE(PYZ(worker.pure), worker.scripts, worker.binaries, worker.datas,
+    name='InternetGuard-Updater', debug=False, strip=False, upx=False, console=False)
+bundle = COLLECT(gui, cli, updater, a.binaries, a.datas, strip=False, upx=False, name='InternetGuard')

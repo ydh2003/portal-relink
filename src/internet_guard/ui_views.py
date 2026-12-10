@@ -150,6 +150,15 @@ class PortalRelinkUI:
         )
         self.offline_badge.pack(anchor="w", pady=(0, b.px(10)))
 
+        self.update_btn = ModernButton(
+            self.side_footer, b, text="检查更新", icon="refresh", variant="secondary", height=30,
+            font_size=8, command=self.app.update_action,
+        )
+        self.update_btn.pack(fill="x", pady=(0, b.px(4)))
+        self.update_detail = tk.Label(self.side_footer, textvariable=self.app.update_var,
+                                      font=ui_font(8), wraplength=b.px(170), justify="left", anchor="w")
+        self.update_detail.pack(fill="x", pady=(0, b.px(8)))
+
         footer_btns = tk.Frame(self.side_footer, bd=0, highlightthickness=0)
         footer_btns.pack(fill="x")
         self._footer_btns = footer_btns
@@ -215,6 +224,7 @@ class PortalRelinkUI:
         self.side_spacer.configure(bg=p.sidebar_bg)
         self.side_footer.configure(bg=p.sidebar_bg)
         self.offline_badge.configure(bg=p.sidebar_bg, fg=p.text_muted)
+        self.update_detail.configure(bg=p.sidebar_bg, fg=p.text_secondary)
         self._footer_btns.configure(bg=p.sidebar_bg)
 
     def _on_workspace_theme(self, p: ThemePalette):

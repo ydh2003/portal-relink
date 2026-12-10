@@ -2,7 +2,7 @@ param([switch]$RemoveData, [switch]$RemoveCredentials)
 $ErrorActionPreference = 'Stop'
 $Data = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'InternetGuard'))
 $App = Join-Path $Data 'app'
-if (Get-Process -Name 'InternetGuard','InternetGuard-cli' -ErrorAction SilentlyContinue) { throw 'First exit via the tray so temporary proxy settings can be restored.' }
+if (Get-Process -Name 'InternetGuard','InternetGuard-cli','InternetGuard-Updater' -ErrorAction SilentlyContinue) { throw 'Wait for any update to finish, then exit via the tray so temporary proxy settings can be restored.' }
 if (Test-Path -LiteralPath (Join-Path $Data 'proxy-recovery.dpapi')) { throw 'Recovery is pending. Launch the program to restore proxy settings before uninstalling.' }
 if ((Read-Host 'Remove Internet Guard startup task and app? Type YES') -ne 'YES') { return }
 $TaskName = 'InternetGuard-' + [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value

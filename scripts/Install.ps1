@@ -6,7 +6,7 @@ $User = [System.Security.Principal.WindowsIdentity]::GetCurrent()
 $TaskName = 'InternetGuard-' + $User.User.Value
 if ((Read-Host 'Install per-user startup task and offline app? Type YES') -ne 'YES') { return }
 if (-not (Test-Path -LiteralPath (Join-Path $Source 'InternetGuard.exe'))) { throw 'Extract the complete release folder first.' }
-if ((Get-Process -Name 'InternetGuard','InternetGuard-cli' -ErrorAction SilentlyContinue)) { throw 'Exit Internet Guard through its tray menu before installing.' }
+if (Get-Process -Name 'InternetGuard','InternetGuard-cli','InternetGuard-Updater' -ErrorAction SilentlyContinue) { throw 'Wait for any update to finish and exit Internet Guard through its tray menu before installing.' }
 New-Item -ItemType Directory -Path $App -Force | Out-Null
 if ([IO.Path]::GetFullPath($Source) -ne [IO.Path]::GetFullPath($App)) {
     Get-ChildItem -LiteralPath $Source | Copy-Item -Destination $App -Recurse -Force

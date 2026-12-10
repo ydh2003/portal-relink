@@ -7,6 +7,8 @@ import asyncio
 import threading
 import json
 
+import pytest
+
 
 def isolated_ui_case(name, tmp_path):
     # Production creates one Tk application per process. Repeated destroyed Tk
@@ -487,3 +489,72 @@ def test_wired_setup_switches_window_and_tray_to_the_same_guard(tmp_path, monkey
         app.run()
         app.thread.join(timeout=5)
     assert not app.thread.is_alive() and not store.load().enabled
+
+
+@pytest.mark.parametrize("restore", ["complete", "pending"])
+def test_update_button_preserves_guard_settings_and_waits_for_restore(tmp_path, monkeypatch, restore):
+    if isolated_ui_case(f"test_update_button_preserves_guard_settings_and_waits_for_restore[{restore}]", tmp_path):
+        return
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import pystray
+    from tkinter import messagebox
+
+    from internet_guard import updates
+    from internet_guard.app import DesktopApp
+    from internet_guard.config import Config, ConfigStore
+    from internet_guard.guard import Guard
+    from internet_guard.network import WindowsNetwork
+    from conftest import FakeNetwork
+
+    actions = []
+    data = tmp_path / "data"
+    plan = tmp_path / "install.json"
+    release = updates.ReleaseUpdate("9.0.0", 123, "a" * 64)
+
+    async def check():
+        return release
+
+    async def prepare(selected, install, directory, progress):
+        assert (selected, install, directory) == (release, tmp_path, data.resolve())
+        progress("download", 100)
+        return plan
+
+    async def run_guard(guard):
+        await guard.stop_event.wait()
+        actions.append("restore")
+        guard.final_restore = SimpleNamespace(complete=restore == "complete")
+
+    monkeypatch.setattr(updates, "installed_program", lambda: tmp_path)
+    monkeypatch.setattr(updates, "check_update", check)
+    monkeypatch.setattr(updates, "prepare_update", prepare)
+    monkeypatch.setattr(updates, "start_updater", lambda path: actions.append(("install", path)))
+    monkeypatch.setattr(updates, "discard_plan", lambda path: actions.append(("discard", path)))
+    monkeypatch.setattr(Guard, "run", run_guard)
+    monkeypatch.setattr(WindowsNetwork, "snapshot", lambda *_: FakeNetwork().current)
+    monkeypatch.setattr(pystray, "Icon", Mock())
+    warning = Mock()
+    monkeypatch.setattr(messagebox, "showwarning", warning)
+
+    store = ConfigStore(data)
+    store.save(Config(enabled=True, interface_guid="test-guid", ssid="fixture-wifi",
+                      page_verified=True, probes_verified=True))
+    saved = store.path.read_bytes()
+    app = DesktopApp(data, show_window=True)
+    try:
+        app.ui.update_btn.invoke()
+        deadline = time.monotonic() + 5
+        while app.update_release is None and time.monotonic() < deadline:
+            app.root.update()
+            time.sleep(0.01)
+        assert app.update_release == release
+        assert app.ui.update_btn.cget("text") == "更新并重启"
+        app.ui.update_btn.invoke()
+    finally:
+        app.root.after(5000, lambda: app.loop.call_soon_threadsafe(app.guard.stop))
+        app.run()
+
+    assert store.path.read_bytes() == saved and store.load().enabled
+    assert actions == ["restore", ("install" if restore == "complete" else "discard", plan)]
+    assert warning.called == (restore == "pending")

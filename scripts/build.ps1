@@ -31,5 +31,17 @@ try {
     Copy-Item -LiteralPath (Join-Path $Root 'requirements.lock') -Destination $Out
     & (Join-Path $Out 'InternetGuard-cli.exe') smoke --data-dir (Join-Path $Root '.cache\release-smoke') --output (Join-Path $Destination 'smoke-result.json')
     if ($LASTEXITCODE) { throw 'Packaged offline smoke test failed.' }
-    if ($Archive) { Compress-Archive -LiteralPath $Out -DestinationPath (Join-Path $Destination 'InternetGuard-Windows-x64.zip') -Force }
+    if ($Archive) {
+        $Version = & (Join-Path $Out 'InternetGuard-cli.exe') --version
+        if ($LASTEXITCODE -or $Version -cnotmatch '^(0|[1-9][0-9]{0,4})(\.(0|[1-9][0-9]{0,4})){2}$') { throw 'Invalid packaged version.' }
+        $ArchivePath = Join-Path $Destination 'InternetGuard-Windows-x64.zip'
+        Compress-Archive -LiteralPath $Out -DestinationPath $ArchivePath -Force
+        $Manifest = @{
+            schema = 1
+            version = $Version
+            size = (Get-Item -LiteralPath $ArchivePath).Length
+            sha256 = (Get-FileHash -LiteralPath $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+        }
+        $Manifest | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Destination 'update.json') -Encoding utf8
+    }
 } finally { Pop-Location }

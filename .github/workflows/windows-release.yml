@@ -1,0 +1,101 @@
+name: Publish Windows release
+
+on:
+  push:
+    branches:
+      - 'release/windows/**'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag, such as v0.1.6
+        required: true
+        type: string
+      source_sha:
+        description: Full source commit SHA
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-2022
+    steps:
+      - name: Resolve release coordinates
+        id: release
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_REF: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_SHA: ${{ inputs.source_sha }}
+        run: |
+          if ($env:EVENT_NAME -eq 'push') {
+              if ($env:RELEASE_REF -notmatch '^release/windows/(v[0-9]+\.[0-9]+\.[0-9]+)/([0-9a-f]{40})$') {
+                  throw 'Expected release/windows/<version tag>/<full source SHA>.'
+              }
+              $tag = $Matches[1]
+              $sha = $Matches[2]
+          } else {
+              $tag = $env:INPUT_TAG
+              $sha = $env:INPUT_SHA
+          }
+          if ($tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$' -or $sha -cnotmatch '^[0-9a-f]{40}$') {
+              throw 'Invalid release tag or source SHA.'
+          }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "sha=$sha" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.release.outputs.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build and test the Windows ZIP
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          $version = python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])"
+          if ($LASTEXITCODE -ne 0 -or "v$version" -ne $env:RELEASE_TAG) { throw 'Source version and release tag differ.' }
+          python -m venv .venv
+          if ($LASTEXITCODE -ne 0) { throw 'Could not create the build environment.' }
+          .\scripts\build.ps1 -Archive
+
+      - name: Publish ZIP and update manifest
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          SOURCE_SHA: ${{ steps.release.outputs.sha }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          $sha = $env:SOURCE_SHA
+          if ((git rev-parse HEAD) -ne $sha) { throw 'Unexpected build commit.' }
+
+          $existing = @(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}")
+          if ($LASTEXITCODE -ne 0) { throw 'Could not verify the release tag.' }
+          if ($existing.Count -and ($existing[-1] -split '\s+')[0] -ne $sha) { throw 'Tag points to another commit.' }
+
+          $zip = Get-Item -LiteralPath 'dist/InternetGuard-Windows-x64.zip'
+          $manifest = Get-Content -LiteralPath 'dist/update.json' -Raw -Encoding UTF8 | ConvertFrom-Json
+          if ($manifest.version -ne $tag.Substring(1) -or $manifest.size -ne $zip.Length) {
+              throw 'The update manifest does not match the release.'
+          }
+          $notes = Get-Content -LiteralPath CHANGELOG.md -Raw -Encoding UTF8
+          $heading = [regex]::Escape($tag)
+          $match = [regex]::Match($notes, "(?ms)^## $heading(?:[ \t][^\r\n]*)?\r?\n(.*?)(?=^## |\z)")
+          if (-not $match.Success) { throw 'Version missing from CHANGELOG.md.' }
+          $match.Groups[1].Value.Trim() | Set-Content -LiteralPath 'dist/release-notes.md' -Encoding utf8
+
+          gh release create $tag $zip.FullName 'dist/update.json' --repo $env:GITHUB_REPOSITORY --target $sha --title "Portal Relink $tag" --notes-file 'dist/release-notes.md' --latest
+          if ($LASTEXITCODE -ne 0) { throw 'Release publication failed.' }

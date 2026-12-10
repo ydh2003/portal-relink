@@ -2,7 +2,7 @@
 
 Portal Relink 是 Windows 网络守护工具，用于在校园网门户会话失效后通过官方页面恢复连接。运行包自带 Python、Chromium 和全部依赖。
 
-**v0.1.6** 支持电子科技大学清水河有线校园网和自定义 Wi-Fi 门户。新版增加有线绑定、重登状态复查、凭据下拉菜单以及报告和运行记录面板。 [更新记录](CHANGELOG.md)
+Portal Relink 支持电子科技大学清水河有线校园网和自定义 Wi-Fi 门户。**v0.1.7** 增加应用内检查更新和一键安装。 [更新记录](CHANGELOG.md)
 
 ## 当前状态与安全边界
 
@@ -14,7 +14,7 @@ Portal Relink 是 Windows 网络守护工具，用于在校园网门户会话失
 
 ## 使用独立运行文件夹
 
-从 [GitHub Releases](https://github.com/ydh2003/portal-relink/releases) 下载 `InternetGuard-Windows-x64.zip`，按 [快速开始](START-HERE.md) 解压并运行。从旧版升级时先通过托盘菜单退出旧程序，已保存的配置和凭据会继续使用。
+从 GitHub Releases 下载 `InternetGuard-Windows-x64.zip`，按快速开始解压并运行。 [GitHub Releases](https://github.com/ydh2003/portal-relink/releases) · [快速开始](START-HERE.md)
 
 1. 解压完整 ZIP，保留 EXE 同目录下的 `_internal` 文件夹。
 2. 双击 `InternetGuard.exe`。如需登录后自动启动，可在 PowerShell 中运行随包的 `Install.ps1`，阅读提示并输入 `YES`。安装器不会启动自动登录。
@@ -42,6 +42,14 @@ Portal Relink 是 Windows 网络守护工具，用于在校园网门户会话失
 0.1.5 补齐 `CredRead` 转换凭据修改时间时动态加载的 `win32timezone` 依赖。该遗漏只影响打包版本读取，可能造成“保存成功、启用失败”；不表示凭据被删除或用户只复制了 EXE。构建显式收集该模块，凭据 API 也显式导入。独立 EXE 自测新增真正的 Windows FILETIME 转换，通过读取自测报告文件的时间元数据覆盖这条原生依赖路径，不读取用户凭据。
 
 关闭设置窗口只会隐藏到托盘。“退出”会先恢复临时代理并保存暂停状态。锁屏不会停止程序；注销 Windows 后不运行。
+
+## 应用内更新
+
+从 v0.1.7 起，打包版在启动后和运行期间每隔六小时检查 GitHub Releases。也可以点击左侧底部或托盘菜单中的「检查更新」。发现新版时显示版本号，点击「更新并重启」后，应用显示下载进度，校验 ZIP，恢复临时代理，再安装并打开新版窗口。
+
+换版会沿用原数据目录、网络绑定、守护启用状态、浏览器数据和 Windows 凭据。通过随包脚本设置的开机启动任务继续使用原安装路径。代理恢复失败时，请按窗口提示处理后重新打开应用，再检查更新。
+
+从 v0.1.6 或更早版本升级时，先从托盘退出旧程序，再完整解压新版 ZIP。如果使用了旧版的开机启动任务，请用新版随包的 `Install.ps1` 更新安装目录中的程序。账号和密码继续由 Windows 凭据管理器提供。旧版的托盘退出操作会保存暂停状态，可在新版窗口重新启用守护。
 
 ## Clash 协同与恢复
 
@@ -89,7 +97,7 @@ Portal Relink 是 Windows 网络守护工具，用于在校园网门户会话失
 
 ## 从源码构建
 
-使用 CPython 3.12 x64 在当前目录创建 `.venv`，运行 `scripts/build.ps1`。构建阶段需要联网安装 `requirements.lock` 和预下载浏览器，运行阶段不需要。脚本先跑测试，再生成 GUI/CLI 运行文件夹并执行离线模拟自测；默认不生成 ZIP。只有显式传入 `-Archive` 才生成压缩文件。
+使用 CPython 3.12 x64 在当前目录创建 `.venv`，运行 `scripts/build.ps1`。构建阶段需要联网安装 `requirements.lock` 和预下载浏览器。脚本先跑测试，再生成 GUI/CLI 运行文件夹并执行离线模拟自测。传入 `-Archive` 可同时生成发布用 ZIP 和 `update.json`。
 
 ```powershell
 python -m venv .venv
@@ -97,5 +105,11 @@ python -m venv .venv
 ```
 
 单独运行测试：`.\.venv\Scripts\python.exe -m pytest -q`。依赖已固定版本；浏览器修订版本由 Playwright 1.63.0 固定。原始 HAR 和 Word 不会进入安装包。
+
+### 发布 Windows 版本
+
+更新 `pyproject.toml`、`src/internet_guard/__init__.py` 和 `CHANGELOG.md` 并提交。将发布工作流合入默认分支后，在 Actions 中运行 **Publish Windows release**，填入 `v主版本.次版本.修订版本` 标签和完整源码提交 SHA。工作流会构建、测试并上传 `InternetGuard-Windows-x64.zip` 与 `update.json`。
+
+`update.json` 的 `schema` 为 `1`，`version` 使用不带 `v` 的版本号，`size` 为 ZIP 字节数，`sha256` 为 ZIP 的小写 SHA-256。应用根据最新正式 Release 及其附件检查更新。手动发布时应上传完整打包 ZIP 和与它对应的清单。
 
 真实登录、真实 TUN 开关、开机/锁屏/休眠以及代理恢复的现场验收需要用户参与。模拟测试通过不等于这些场景已经实测通过。

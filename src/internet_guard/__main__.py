@@ -2,7 +2,6 @@ import argparse
 import asyncio
 import ctypes
 import dataclasses
-import hashlib
 import json
 import sys
 import time
@@ -11,6 +10,7 @@ from pathlib import Path
 from . import __version__
 
 from .config import ConfigStore, atomic_write, default_data_dir
+from .instance import instance_lock
 
 
 def diagnostics(config):
@@ -44,6 +44,8 @@ def main(argv=None):
     parser.add_argument("--data-dir", type=Path, default=default_data_dir())
     parser.add_argument("--output", type=Path)
     parser.add_argument("--srun-portal", metavar="URL", help="Explicit wired SRun portal URL")
+    parser.add_argument("--version", action="version", version=__version__)
+    parser.add_argument("--show-window", action="store_true")
     args = parser.parse_args(argv)
     if args.srun_portal is not None and args.command not in ("diagnose", "inspect-srun", "srun-setup"):
         parser.error("--srun-portal requires diagnose, inspect-srun or srun-setup")
@@ -53,22 +55,12 @@ def main(argv=None):
         parser.error("Windows is required")
     try:
         if args.command in ("run", "srun-setup", "srun-watch"):
-            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel.CreateMutexW.restype = ctypes.c_void_p
-            kernel.CreateMutexW.argtypes = (ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p)
-            kernel.CloseHandle.argtypes = (ctypes.c_void_p,)
             # Different --data-dir values must not permit competing transactions
             # against the same current-user proxy settings.
-            name = "Local\\InternetGuard-" + hashlib.sha256(str(Path.home()).lower().encode()).hexdigest()[:20]
-            ctypes.set_last_error(0)
-            handle = kernel.CreateMutexW(None, False, name)
-            if not handle:
-                return 1
-            if ctypes.get_last_error() == 183:
-                kernel.CloseHandle(handle)
-                ctypes.windll.user32.MessageBoxW(None, "Internet Guard 已经在运行。请从任务栏右下角的托盘菜单退出旧程序，再启动此版本。\n关闭设置窗口只会隐藏，不会退出。", "Internet Guard", 0x40)
-                return 0
-            try:
+            with instance_lock() as acquired:
+                if not acquired:
+                    ctypes.windll.user32.MessageBoxW(None, "Internet Guard 已经在运行。请从托盘退出旧程序后再启动。", "Internet Guard", 0x40)
+                    return 0
                 if args.command == "srun-setup":
                     from .srun_guard import configure
                     return configure(args.data_dir, args.srun_portal)
@@ -76,9 +68,7 @@ def main(argv=None):
                     from .srun_guard import watch
                     return watch(args.data_dir)
                 from .app import DesktopApp
-                DesktopApp(args.data_dir).run()
-            finally:
-                kernel.CloseHandle(handle)
+                DesktopApp(args.data_dir, show_window=args.show_window).run()
             return 0
         if args.command == "inspect-srun":
             from .reports import ReportStore, make_srun_report

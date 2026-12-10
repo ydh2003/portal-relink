@@ -4,6 +4,7 @@ import os
 import queue
 import threading
 import time
+import webbrowser
 from pathlib import Path
 
 from . import __version__
@@ -22,6 +23,7 @@ from .security import CredentialVault, credential_error_code, protect_directory,
 from .srun import SessionStatus, capture_page
 from .srun_guard import QINGSHUIHE_ENTRY, SrunBinding, current_binding
 from .system_proxy import WinInetProxy
+from . import updates
 from .ui_theme import (
     IconLibrary,
     THEMES,
@@ -36,8 +38,9 @@ from .ui_widgets import ThemeBinder, tone_colors
 
 class DesktopApp:
     VERIFY_TIMEOUT = 60
+    UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1000
 
-    def __init__(self, directory: Path):
+    def __init__(self, directory: Path, *, show_window=False):
         enable_dpi_awareness()
         import tkinter as tk
         from tkinter import ttk
@@ -124,6 +127,12 @@ class DesktopApp:
         self.wired_changing_credentials = False
         self.wired_check_var = tk.StringVar(value=wired_message)
         self.wired_state_var = tk.StringVar(value="等待启动" if self.active_mode == "wired" else "有线守护未启用")
+        self.update_var = tk.StringVar()
+        self.update_release = None
+        self.update_future = None
+        self.update_plan = None
+        self.update_notified = ""
+        self._install_directory = updates.installed_program()
 
         self.vars = {
             key: tk.StringVar(value=getattr(self.config, key))
@@ -192,15 +201,20 @@ class DesktopApp:
                 pystray.MenuItem("人工登录", lambda *_: self.events.put(("manual", None))),
                 pystray.MenuItem("打开日志", lambda *_: self.events.put(("logs", None))),
                 pystray.MenuItem("打开检查报告文件夹", lambda *_: self.events.put(("reports", None))),
+                pystray.MenuItem("检查更新", lambda *_: self.events.put(("update_check", None))),
                 pystray.MenuItem("退出（先恢复临时代理）", lambda *_: self.events.put(("quit", None))),
             ),
         )
         self.icon.run_detached()
         self.root.after(100, self.poll)
         self.root.after(300, self._auto_telemetry_tick)
+        if self._install_directory is not None:
+            self.root.after(1800, self._auto_update_tick)
         if self.active_mode == "wired":
             self.ui.switch_page("wired", refresh=False)
-        if self.guard.config.enabled or (self.active_mode == "wifi" and not invalid_config and self.store.path.exists()):
+        if not show_window and (
+            self.guard.config.enabled or (self.active_mode == "wifi" and not invalid_config and self.store.path.exists())
+        ):
             self.root.withdraw()
 
     def _apply_ttk_scrollbar_theme(self, p):
@@ -800,6 +814,8 @@ class DesktopApp:
         return True
 
     def pause(self):
+        if self._stopping:
+            return False
         if self.active_mode == "wired":
             return self._pause_wired()
         cfg = dataclasses.replace(self.config, enabled=False)
@@ -860,7 +876,90 @@ class DesktopApp:
         except Exception:
             self.error("report_folder_unavailable")
 
+    def _auto_update_tick(self):
+        if self._stopping:
+            return
+        self.check_updates(manual=False)
+        self.root.after(self.UPDATE_INTERVAL_MS, self._auto_update_tick)
+
+    def _show_update(self, detail, button="检查更新", busy=False):
+        self.update_var.set(detail)
+        self.ui.update_btn.configure(text=button, state="disabled" if busy else "normal")
+
+    def check_updates(self, manual=True):
+        if self._stopping or self.update_future is not None:
+            return
+        if manual:
+            self._show_update("正在检查 GitHub Releases…", busy=True)
+        future = asyncio.run_coroutine_threadsafe(updates.check_update(), self.loop)
+        self.update_future = future
+        future.add_done_callback(lambda result: self.events.put(("update_checked", (manual, result))))
+
+    def _update_checked(self, manual, future):
+        self.update_future = None
+        if self._stopping:
+            return
+        try:
+            self.update_release = future.result()
+        except Exception:
+            if not manual:
+                return
+            self.update_release = None
+            self._show_update("暂时无法检查更新，请稍后重试。")
+            return
+        if not self.update_release:
+            self._show_update("当前已是最新版本。" if manual else "")
+            return
+        version = self.update_release.version
+        button = "更新并重启" if self._install_directory else "打开发布页"
+        self._show_update(f"发现新版本 v{version}", button)
+        if self.root.state() == "withdrawn" and self.update_notified != version:
+            self.update_notified = version
+            self.icon.notify(f"可更新至 v{version}", "Portal Relink")
+
+    def update_action(self):
+        if self._stopping or self.update_future is not None:
+            return
+        if not self.update_release:
+            self.check_updates()
+            return
+        if self._install_directory is None:
+            webbrowser.open(updates.RELEASES)
+            return
+        self._show_update("正在下载更新。", "下载中…", busy=True)
+
+        def progress(phase, percent):
+            self.events.put(("update_progress", (phase, percent)))
+
+        operation = updates.prepare_update(
+            self.update_release, self._install_directory, self.directory.resolve(), progress,
+        )
+        future = asyncio.run_coroutine_threadsafe(operation, self.loop)
+        self.update_future = future
+        future.add_done_callback(lambda result: self.events.put(("update_prepared", result)))
+
+    def _update_prepared(self, future):
+        self.update_future = None
+        try:
+            plan = future.result()
+        except Exception:
+            if not self._stopping:
+                self._show_update("下载或校验失败，点击重试。", "更新并重启")
+            return
+        if self._stopping:
+            updates.discard_plan(plan)
+            return
+        self.update_plan = plan
+        self._stopping = True
+        self._show_update("正在停止守护并恢复代理，安装后会重启。", "安装中…", busy=True)
+        if self.manual_future:
+            self.manual_future.cancel()
+        # Unlike a tray quit, an update must keep the persisted enabled state.
+        self.loop.call_soon_threadsafe(self.guard.stop)
+
     def quit(self):
+        if self._stopping:
+            return
         from tkinter import messagebox
         if messagebox.askyesno("退出", "退出前会恢复临时代理并暂停守护。下次登录后也保持暂停。", parent=self.root):
             if not self.pause():
@@ -955,6 +1054,17 @@ class DesktopApp:
                     self.root.lift()
                     apply_dwm_titlebar(self.root, self.binder.palette)
                     self.request_telemetry_refresh()
+                elif kind == "update_check":
+                    self.events.put(("show", None))
+                    self.check_updates()
+                elif kind == "update_checked":
+                    self._update_checked(*value)
+                elif kind == "update_progress" and not self._stopping:
+                    phase, percent = value
+                    detail = f"已下载 {percent}%" if phase == "download" else "正在校验并准备安装包…"
+                    self._show_update(detail, "下载中…" if phase == "download" else "校验中…", busy=True)
+                elif kind == "update_prepared":
+                    self._update_prepared(value)
                 elif kind in ("pause", "resume", "manual", "logs", "reports", "quit"):
                     {"pause": self.pause, "resume": self.resume, "manual": self.manual,
                      "logs": self.open_logs, "reports": self.open_reports, "quit": self.quit}[kind]()
@@ -975,10 +1085,17 @@ class DesktopApp:
                         self.error("manual_browser_failed")
                 elif kind == "stopped":
                     self._stopping = True
-                    pending = (not self.guard.final_restore.complete if self.guard.final_restore is not None
-                               else self.guard.status.state == State.RESTORE_PENDING)
+                    pending = self.guard.final_restore is None or not self.guard.final_restore.complete
                     if pending:
                         messagebox.showwarning("代理恢复未完成", "已保留加密恢复记录。请检查 Clash；下次启动会优先恢复。", parent=self.root)
+                    if self.update_plan:
+                        try:
+                            if not pending:
+                                updates.start_updater(self.update_plan)
+                            else:
+                                updates.discard_plan(self.update_plan)
+                        except Exception:
+                            messagebox.showerror("更新未完成", "请重新启动 Portal Relink 后再试。", parent=self.root)
                     self.icon.stop()
                     self.root.destroy()
                     return
