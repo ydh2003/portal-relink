@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import json
 import tkinter as tk
-from datetime import datetime
-from tkinter import filedialog, ttk
-from urllib.parse import urlsplit
+from datetime import datetime, timezone
+from tkinter import filedialog
 
 from . import __version__
-from .models import AuthCode, LABELS, State
+from .models import AuthCode, LABELS, REASONS, State
+from .profiles import ACCESS_LABELS, AUTH_LABELS
+from .reports import MAX_REPORT_BYTES, sanitize_structure
 from .ui_theme import ThemePalette, draw_app_emblem
 from .ui_widgets import (
     Card,
@@ -28,40 +29,95 @@ from PIL import ImageTk
 
 
 _OUTCOME_LABELS = {
-    AuthCode.READY.value: ("控件就绪（未提交）", "success"),
-    "session_active": ("门户会话仍有效", "warning"),
-    "login_unconfirmed": ("登录结果未确认", "danger"),
-    AuthCode.PAGE_CHANGED.value: ("未匹配登录表单", "warning"),
-    AuthCode.CAPTCHA.value: ("需要验证码", "warning"),
+    AuthCode.READY.value: ("已识别登录页（可自动重连）", "success"),
+    AuthCode.SESSION_ACTIVE.value: ("当前已在线", "success"),
+    AuthCode.LOGIN_UNCONFIRMED.value: ("登录结果待确认", "warning"),
+    AuthCode.PAGE_CHANGED.value: ("未匹配到登录表单", "warning"),
+    AuthCode.CAPTCHA.value: ("网页要求验证码", "warning"),
     AuthCode.CREDENTIAL_ERROR.value: ("网页提示账号或密码错误", "danger"),
-    AuthCode.ACCOUNT_RESTRICTED.value: ("账号受限或欠费", "danger"),
-    AuthCode.UNREACHABLE.value: ("页面不可达", "danger"),
-    AuthCode.CANCELLED.value: ("流程取消或已联网", "neutral"),
-    "authenticated": ("有线门户已认证", "success"),
-    "login_required": ("有线门户待登录", "warning"),
-    "captcha_required": ("有线门户要求验证码", "warning"),
-    "unrecognized_page": ("未识别有线门户页", "warning"),
-    "wired_route_not_confirmed": ("有线路由未确认", "danger"),
-    "portal_unavailable": ("有线门户不可达", "danger"),
+    AuthCode.ACCOUNT_RESTRICTED.value: ("网页提示账号受限", "danger"),
+    AuthCode.UNREACHABLE.value: ("无法打开登录页", "danger"),
+    "cancelled": ("本次检查已结束", "neutral"),
+    "already_online": ("当前已在线", "success"),
+    "navigation_away": ("网页已跳离认证站点", "warning"),
+    "authenticated": ("当前已在线", "success"),
+    "login_required": ("已识别登录页（可自动重连）", "success"),
+    "captcha_required": ("网页要求验证码", "warning"),
+    "unrecognized_page": ("未匹配到登录表单", "warning"),
+    "invalid_srun_entry": ("深澜入口网址有误", "danger"),
+    "wired_route_not_confirmed": ("登录页的直连路由未确认", "danger"),
+    "portal_unavailable": ("无法打开登录页", "danger"),
+    "network_changed": ("检查期间网络发生变化", "warning"),
     "timeout": ("检查超时", "danger"),
-    "inspection_error": ("本地检查异常", "danger"),
-    "settings_changed": ("设置变更已丢弃", "warning"),
-    "restore_pending": ("代理恢复待处理", "danger"),
-    "configuration_save_failed": ("结果保存失败", "danger"),
+    "inspection_error": ("检查失败", "danger"),
+    "settings_changed": ("设置已变更，请重新检查", "warning"),
+    "restore_pending": ("待还原临时代理设置", "danger"),
+    "configuration_save_failed": ("检查结果保存失败", "danger"),
 }
 
 _DETAIL_LABELS = {
-    "navigation_away": "网页跳离了可信认证站点",
-    "already_online": "当前已经联网，未打开认证页",
-    "network_identity_not_confirmed": "目标网络或 IP 未确认",
-    "physical_route_not_confirmed": "直连物理路由未确认（可能受 VPN/TUN 影响）",
-    "fresh_entry_unavailable": "未获取到本次新鲜认证跳转",
-    "untrusted_entry": "入口跳转到非可信站点",
-    "network_changed": "检查期间网络发生变化",
+    "ready": "已找到唯一可用的账号框、密码框和登录按钮。",
+    "navigation_away": "网页已跳离认证站点，请确认登录网址或当前联网状态。",
+    "already_online": "当前已经联网。下次出现登录表单时可重新检查。",
+    "network_identity_not_confirmed": "请接入绑定的网络，并等待系统获取 IP 和网关。",
+    "physical_route_not_confirmed": REASONS["physical_route_not_confirmed"],
+    "wired_route_not_confirmed": REASONS["physical_route_not_confirmed"],
+    "fresh_entry_unavailable": "未收到当前网络提供的登录跳转。请检查网络和登录网址。",
+    "untrusted_entry": "登录跳转到了其他站点，请核对可信站点源。",
+    "network_changed": "检查期间网络发生变化，请在连接稳定后重试。",
+    "captcha": REASONS["captcha"],
+    "captcha_required": REASONS["captcha"],
+    "credential_error": "检查只读取到网页提示，请打开登录页确认账号状态。",
+    "account_restricted": REASONS["account_restricted"],
+    "page_changed": REASONS["page_changed"],
+    "unrecognized_page": REASONS["page_changed"],
+    "portal_unavailable": "请检查登录网址，以及当前网络是否能访问该地址。",
+    "unreachable": "请检查登录网址、本机浏览器和当前网络。",
+    "settings_changed": "配置发生变化，请用当前设置重新检查。",
+    "restore_pending": REASONS["proxy_restore_failed"],
+    "timeout": "登录页未在时限内加载完成，请确认网络和登录网址后重试。",
+    "inspection_error": "请检查浏览器运行文件，也可以在日志中查看本地错误。",
+    "configuration_save_failed": "请检查数据目录权限和可用空间后重试。",
 }
 
-_USE_SAVED_ACCOUNT = "使用已保存的账号"
-_CHANGE_WIRED_ACCOUNT = "更换账号或密码"
+
+def report_conclusion(code):
+    return _OUTCOME_LABELS.get(code, ("检查结果待确认", "neutral"))
+
+
+def report_explanation(code):
+    return _DETAIL_LABELS.get(code, "无附加说明。")
+
+
+def format_local_timestamp(value):
+    if not isinstance(value, str):
+        return "时间未记录"
+    try:
+        stamp = datetime.fromisoformat(value)
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        return stamp.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    except (ValueError, OSError, OverflowError):
+        return "时间未记录"
+
+
+def _read_report(path):
+    with path.open("rb") as stream:
+        data = stream.read(MAX_REPORT_BYTES + 1)
+    if len(data) > MAX_REPORT_BYTES:
+        raise ValueError("report_too_large")
+    result = json.loads(data)
+    if not isinstance(result, dict):
+        raise ValueError("invalid_report")
+    return result
+
+
+def _report_code(data):
+    detail = data.get("detail")
+    outcome = data.get("outcome") or data.get("status")
+    if detail == "already_online":
+        return "already_online"
+    return outcome if isinstance(outcome, str) else "inspection_error"
 
 
 class PortalRelinkUI:
@@ -76,10 +132,12 @@ class PortalRelinkUI:
         self.active_page = "overview"
         self.step_cards: list[dict] = []
         self.telemetry_labels: dict[str, tk.Label] = {}
-        self.timeline_rows: list[dict] = []
         self.report_items: list = []
         self.selected_report_path = None
         self.report_list_widgets: list[dict] = []
+        self._details_attention = None
+        self._network_snapshot = None
+        self.update_notice = None
         self._build_shell()
         self.switch_page("overview", refresh=False)
 
@@ -124,11 +182,10 @@ class PortalRelinkUI:
         self.nav_wrap = tk.Frame(self.sidebar, bd=0, highlightthickness=0)
         self.nav_wrap.pack(fill="x", padx=b.px(10))
         nav_specs = [
-            ("overview", "概览监控", "dashboard"),
-            ("wired", "有线校园网", "proxy"),
-            ("portal", "门户与校准", "portal"),
-            ("security", "凭据与代理", "key"),
-            ("reports", "报告与日志", "reports"),
+            ("overview", "运行状态", "dashboard"),
+            ("connect", "连接与认证", "network"),
+            ("settings", "代理与设置", "proxy"),
+            ("reports", "诊断与日志", "reports"),
         ]
         for key, title, icon in nav_specs:
             item = NavItem(self.nav_wrap, b, key, title, icon, self.switch_page)
@@ -144,7 +201,7 @@ class PortalRelinkUI:
 
         self.offline_badge = tk.Label(
             self.side_footer,
-            text="纯本地运行 · 无模型依赖",
+            text="配置与账号仅保存于本机",
             font=ui_font(8),
             anchor="w",
         )
@@ -203,9 +260,8 @@ class PortalRelinkUI:
             self.pages[key] = ScrollableFrame(self.pages_host, b)
 
         self._build_overview_page(self.pages["overview"].content)
-        self._build_wired_page(self.pages["wired"].content)
-        self._build_portal_page(self.pages["portal"].content)
-        self._build_security_page(self.pages["security"].content)
+        self._build_connection_page(self.pages["connect"].content)
+        self._build_settings_page(self.pages["settings"].content)
         self._build_reports_page(self.pages["reports"].content)
 
         b.register(self._on_theme)
@@ -231,14 +287,51 @@ class PortalRelinkUI:
         self.workspace.configure(bg=p.bg)
         self.pages_host.configure(bg=p.bg)
 
+    def show_update_notice(self, version, *, can_install):
+        self.dismiss_update_notice()
+        b = self.binder
+        window = self.update_notice = tk.Toplevel(self.root)
+        window.withdraw()
+        window.title("Portal Relink 更新")
+        window.transient(self.root)
+        window.resizable(False, False)
+        window.protocol("WM_DELETE_WINDOW", self.dismiss_update_notice)
+        window.bind("<Escape>", lambda _event: self.dismiss_update_notice())
+        panel = self._surface_frame(window)
+        panel.pack(fill="both", expand=True, ipadx=b.px(18), ipady=b.px(14))
+        self._surface_label(panel, f"发现新版本 v{version}", bold=True).pack(anchor="w", padx=b.px(20))
+        detail = (f"当前版本为 v{__version__}。更新完成后，Portal Relink 会自动重启。" if can_install
+                  else f"当前版本为 v{__version__}。可在 GitHub 发布页查看版本说明和下载文件。")
+        self._surface_label(panel, detail, muted=True, wrap=315).pack(anchor="w", padx=b.px(20),
+                                                                   pady=(b.px(7), b.px(15)))
+        actions = self._surface_frame(panel)
+        actions.pack(fill="x", padx=b.px(20))
+        ModernButton(actions, b, text="更新并重启" if can_install else "打开发布页", variant="primary",
+                     command=self.app.update_action).pack(side="right")
+        ModernButton(actions, b, text="稍后", variant="secondary", command=self.dismiss_update_notice
+                     ).pack(side="right", padx=(0, b.px(8)))
+
+        window.update_idletasks()
+        left = self.root.winfo_rootx() + (self.root.winfo_width() - window.winfo_reqwidth()) // 2
+        top = self.root.winfo_rooty() + (self.root.winfo_height() - window.winfo_reqheight()) // 2
+        window.geometry(f"+{max(0, left)}+{max(0, top)}")
+        window.deiconify()
+        window.lift()
+
+    def dismiss_update_notice(self):
+        if self.update_notice is not None:
+            self.update_notice.destroy()
+            self.update_notice = None
+
     def _on_theme(self, p: ThemePalette):
         self.theme_btn.configure(
             text="浅色" if p.is_dark else "深色",
             icon="sun" if p.is_dark else "moon",
         )
-        self._refresh_step_cards()
-        self._refresh_timeline()
-        self._refresh_hero_tone(self.app.last_guard_status)
+        self.update_guard_status(self.app.last_guard_status)
+        self._highlight_selected_report()
+        if self.active_page == "reports":
+            self._render_report_detail(self.selected_report_path)
 
     def switch_page(self, key: str, refresh: bool = True):
         if key not in self.pages:
@@ -253,8 +346,8 @@ class PortalRelinkUI:
             self.refresh_reports_list()
         elif refresh and key == "overview":
             self.app.request_telemetry_refresh()
-        elif key == "wired":
-            self.refresh_wired_controls()
+        elif key == "connect":
+            self.refresh_connection()
 
     def active_scroller(self) -> ScrollableFrame | None:
         return self.pages.get(self.active_page)
@@ -266,7 +359,8 @@ class PortalRelinkUI:
         t_lbl = tk.Label(wrap, text=title, font=ui_font(16, "bold"), anchor="w")
         t_lbl.pack(anchor="w")
         s_lbl = tk.Label(wrap, text=subtitle, font=ui_font(9), anchor="w", wraplength=b.px(660), justify="left")
-        s_lbl.pack(anchor="w", pady=(b.px(3), 0))
+        if subtitle:
+            s_lbl.pack(anchor="w", pady=(b.px(3), 0))
         def apply(p: ThemePalette):
             wrap.configure(bg=p.bg)
             t_lbl.configure(bg=p.bg, fg=p.text)
@@ -286,7 +380,7 @@ class PortalRelinkUI:
     # ------------------------------------------------------------------
     def _build_overview_page(self, parent):
         b = self.binder
-        self._page_header(parent, "网络守护概览", "查看实时连接状态、校准就绪进度与 Clash 代理恢复安全状态。", top_pad=16, bottom_pad=10)
+        self._page_header(parent, "运行状态", "", top_pad=16, bottom_pad=10)
 
         # Hero Status Card
         hero_wrap = self._section_wrap(parent, bottom=11)
@@ -298,7 +392,8 @@ class PortalRelinkUI:
         self._hero_top_row = top_row
 
         left = tk.Frame(top_row, bd=0, highlightthickness=0)
-        left.pack(side="left", fill="both", expand=True, padx=(0, b.px(16)))
+        top_row.columnconfigure(0, weight=1)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, b.px(12)))
         self._hero_left = left
 
         badge_row = tk.Frame(left, bd=0, highlightthickness=0)
@@ -306,27 +401,27 @@ class PortalRelinkUI:
         self._hero_badge_row = badge_row
 
         right = tk.Frame(top_row, bd=0, highlightthickness=0)
-        right.pack(side="right", anchor="ne")
+        right.grid(row=0, column=1, sticky="ne")
         self._hero_right = right
 
         b.register(self._apply_hero_containers)
 
         self.hero_pill = StatusPill(badge_row, b, "正在初始化", "neutral")
         self.hero_pill.pack(side="left", padx=(0, b.px(10)))
-        self.hero_meta_lbl = tk.Label(badge_row, text="自动认证默认关闭", font=ui_font(8), anchor="w")
-        self.hero_meta_lbl.pack(side="left")
+        self.hero_meta_lbl = tk.Label(left, text="", font=ui_font(8), anchor="w", wraplength=b.px(280), justify="left")
+        self.hero_meta_lbl.pack(anchor="w", pady=(0, b.px(4)))
 
         self.hero_title_lbl = tk.Label(
-            left, textvariable=self.app.status_var, font=ui_font(15, "bold"), anchor="w", justify="left",
+            left, textvariable=self.app.status_var, font=ui_font(15, "bold"), anchor="w", justify="left", wraplength=b.px(280),
         )
         self.hero_title_lbl.pack(anchor="w")
         self.hero_detail_lbl = tk.Label(
-            left, textvariable=self.app.detail_var, font=ui_font(9), anchor="w", justify="left", wraplength=b.px(430),
+            left, textvariable=self.app.detail_var, font=ui_font(9), anchor="w", justify="left", wraplength=b.px(280),
         )
         self.hero_detail_lbl.pack(anchor="w", pady=(b.px(5), 0))
 
         self.hero_toggle_btn = ModernButton(
-            right, b, text="启用 / 恢复守护", icon="shield", variant="primary", height=36, bold=True, command=self.app.resume,
+            right, b, text="开启自动重连", icon="shield", variant="primary", height=36, bold=True, command=self.app.resume,
         )
         self.hero_toggle_btn.pack(fill="x", pady=(0, b.px(8)))
 
@@ -335,11 +430,11 @@ class PortalRelinkUI:
         self._hero_btn_sub = btn_sub
         b.register(lambda p: btn_sub.configure(bg=p.surface))
         self.hero_manual_btn = ModernButton(
-            btn_sub, b, text="人工登录", variant="secondary", height=31, command=self.app.manual,
+            btn_sub, b, text="手动打开登录页", variant="secondary", height=31, command=self.app.manual,
         )
         self.hero_manual_btn.pack(side="left", padx=(0, b.px(6)))
         self.hero_refresh_btn = ModernButton(
-            btn_sub, b, text="刷新状态", icon="refresh", variant="secondary", height=31, command=self.app.request_telemetry_refresh,
+            btn_sub, b, text="刷新状态", icon="refresh", variant="secondary", height=31, command=self.app.refresh_status,
         )
         self.hero_refresh_btn.pack(side="left")
 
@@ -351,12 +446,8 @@ class PortalRelinkUI:
         steps_grid.pack(fill="x")
         b.register(lambda p: steps_grid.configure(bg=p.bg))
 
-        step_defs = [
-            ("1. 目标网络绑定", "portal"),
-            ("2. 页面与探测校准", "portal"),
-            ("3. 凭据与代理策略", "security"),
-        ]
-        for idx, (title, target_page) in enumerate(step_defs):
+        step_defs = ("1. 绑定网络", "2. 认证方式与检查", "3. 账号与开启")
+        for idx, title in enumerate(step_defs):
             steps_grid.columnconfigure(idx, weight=1, uniform="steps")
             card = tk.Frame(steps_grid, bd=0, highlightthickness=1, cursor="hand2")
             padx = (0, b.px(10)) if idx < 2 else (0, 0)
@@ -375,52 +466,57 @@ class PortalRelinkUI:
             val_lbl = tk.Label(inner, text="检查中…", font=ui_font(8), anchor="w", justify="left", wraplength=b.px(185), cursor="hand2")
             val_lbl.pack(anchor="w", pady=(b.px(5), 0))
 
-            for w in (card, inner, hdr, title_lbl, dot, val_lbl):
-                w.bind("<Button-1>", lambda _e, page=target_page: self.switch_page(
-                    "wired" if self.app.active_mode == "wired" else page))
-            self.step_cards.append(
-                {"card": card, "inner": inner, "hdr": hdr, "title": title_lbl, "wifi_title": title,
-                 "dot": dot, "value": val_lbl, "tone": "neutral"}
-            )
+            link = tk.Label(inner, text="去设置 ›", font=ui_font(8, "bold"), cursor="hand2")
+            link.pack(anchor="w", pady=(b.px(5), 0))
+            card.configure(takefocus=True)
+            card.bind("<Return>", lambda _e, index=idx: self.open_connection_step(index))
+            for widget in (card, inner, hdr, title_lbl, dot, val_lbl, link):
+                widget.bind("<Button-1>", lambda _e, index=idx: self.open_connection_step(index))
+            self.step_cards.append({"card": card, "inner": inner, "hdr": hdr, "title": title_lbl,
+                                    "dot": dot, "value": val_lbl, "link": link})
 
-        # 2-Column Live Telemetry Grid
-        grid_wrap = self._section_wrap(parent, bottom=11)
-        grid = tk.Frame(grid_wrap, bd=0, highlightthickness=0)
-        grid.pack(fill="x")
+        details_wrap = self._section_wrap(parent, bottom=11)
+        summary = Card(details_wrap, b, pad_x=16, pad_y=10)
+        summary.pack(fill="x")
+        self.details_button = ModernButton(summary.body, b, text="展开详情 ▾", variant="secondary", height=29,
+                                           command=lambda: self.set_details_open(not self.details_open))
+        self.details_button.pack(side="right")
+        title_box = self._surface_frame(summary.body)
+        title_box.pack(side="left", fill="x", expand=True, padx=(0, b.px(8)))
+        self._surface_label(title_box, "网络与代理详情", bold=True).pack(anchor="w")
+        self.details_summary = self._surface_label(title_box, "正在读取网络和代理状态…", muted=True, wrap=365)
+        self.details_summary.pack(fill="x")
+        self.details_open = False
+        grid = self.details_grid = tk.Frame(details_wrap, bd=0, highlightthickness=0)
         grid.columnconfigure(0, weight=1, uniform="telemetry")
         grid.columnconfigure(1, weight=1, uniform="telemetry")
         b.register(lambda p: grid.configure(bg=p.bg))
 
-        net_card = Card(grid, b, title="本机网络快照", subtitle="绑定网卡与物理直连路由")
+        net_card = Card(grid, b, title="当前网络详情")
         net_card.grid(row=0, column=0, sticky="nsew", padx=(0, b.px(8)))
         self._add_kv_rows(net_card.body, [
-            ("net_ssid", "目标网络"),
-            ("net_adapter", "网卡接口"),
+            ("net_ssid", "接入方式"),
+            ("net_adapter", "网卡名称"),
             ("net_ipv4", "IPv4 地址"),
             ("net_gateway", "默认网关"),
-            ("net_route", "物理直连路由"),
-            ("net_eth", "有线网卡状态"),
+            ("net_route", "直连路由"),
+            ("probe_summary", "连通性检查"),
         ])
 
-        proxy_card = Card(grid, b, title="Clash 与代理恢复", subtitle="调整前先加密写日志，优先恢复原状")
+        proxy_card = Card(grid, b, title="代理与还原状态")
         proxy_card.grid(row=0, column=1, sticky="nsew", padx=(b.px(8), 0))
         self._add_kv_rows(proxy_card.body, [
             ("sys_proxy", "系统代理 (WinINet)"),
             ("clash_ctrl", "Clash 本地控制"),
             ("clash_tun", "Clash TUN 模式"),
-            ("journal_state", "加密恢复记录"),
+            ("journal_state", "临时设置还原"),
             ("adjust_policy", "临时代理调整"),
-            ("probe_summary", "探测策略"),
         ])
 
         # Timeline & Quick Links Card
         hist_wrap = self._section_wrap(parent, bottom=16)
-        hist_card = Card(hist_wrap, b, title="最近状态动态", subtitle="仅保留状态机标签与脱敏原因，不记录敏感数据", pad_x=18, pad_y=14)
+        hist_card = Card(hist_wrap, b, title="最近自动重连记录", subtitle="显示最近的连接状态变化，详细日志可在“诊断与日志”中查看。", pad_x=18, pad_y=14)
         hist_card.pack(fill="x")
-
-        quick_row = hist_card.header_right
-        ModernButton(quick_row, b, text="打开日志", variant="ghost", height=28, font_size=8, command=self.app.open_logs).pack(side="left", padx=(0, b.px(4)))
-        ModernButton(quick_row, b, text="检查报告", variant="ghost", height=28, font_size=8, command=self.app.open_reports).pack(side="left")
 
         self.overview_timeline_box = tk.Frame(hist_card.body, bd=0, highlightthickness=0)
         self.overview_timeline_box.pack(fill="x")
@@ -473,410 +569,264 @@ class PortalRelinkUI:
         lbl.configure(text=value, fg=fg)
 
     # ------------------------------------------------------------------
-    def _build_wired_page(self, parent):
+    def set_details_open(self, expanded):
+        if self.details_open == expanded:
+            return
+        self.details_open = expanded
+        if expanded:
+            self.details_grid.pack(fill="x", pady=(self.binder.px(8), 0))
+        else:
+            self.details_grid.pack_forget()
+        self.details_button.configure(text="收起详情 ▴" if expanded else "展开详情 ▾")
+
+    def _surface_frame(self, parent):
+        frame = tk.Frame(parent, bd=0, highlightthickness=0)
+        self.binder.register(lambda p: frame.configure(bg=p.surface))
+        return frame
+
+    def _surface_label(self, parent, text="", *, variable=None, bold=False, muted=False, wrap=0):
+        label = tk.Label(parent, text=text, textvariable=variable, font=ui_font(9, "bold" if bold else "normal"),
+                         anchor="w", justify="left", wraplength=self.binder.px(wrap) if wrap else 0)
+        self.binder.register(lambda p: label.configure(bg=p.surface, fg=p.text_muted if muted else p.text))
+        return label
+
+    def _choice_row(self, parent, options, select):
         b = self.binder
-        self._page_header(parent, "有线校园网", "电子科技大学 · 清水河校区")
+        row = self._surface_frame(parent)
+        row.pack(fill="x", pady=(0, b.px(12)))
+        buttons = {}
+        for column, (key, label) in enumerate(options.items()):
+            row.columnconfigure(column, weight=1, uniform="choices")
+            button = ModernButton(row, b, text=label, variant="secondary", height=34,
+                                  command=lambda key=key: select(key))
+            button.grid(row=0, column=column, sticky="ew", padx=(0, b.px(6)) if column + 1 < len(options) else 0)
+            buttons[key] = button
+        return buttons
 
-        connection = Card(self._section_wrap(parent), b, title="网络与门户")
-        connection.pack(fill="x")
-        self.wired_status_pill = StatusPill(connection.header_right, b, "未启用", "neutral", font_size=8)
-        self.wired_status_pill.pack(anchor="e")
-        check_label = tk.Label(connection.body, textvariable=self.app.wired_check_var, font=ui_font(9),
-                               anchor="w", justify="left", wraplength=b.px(480))
-        check_label.pack(fill="x", pady=(0, b.px(10)))
-        b.register(lambda p: check_label.configure(bg=p.surface, fg=p.text_secondary))
-        self.wired_bind_btn = ModernButton(connection.body, b, text="检查并绑定", icon="refresh",
-                                            variant="secondary", command=self.app.check_wired)
-        self.wired_bind_btn.pack(anchor="w")
+    def _build_connection_page(self, parent):
+        app, b = self.app, self.binder
+        self._page_header(parent, "连接与认证", "绑定要守护的网络，再检查登录方式并保存账号。")
+        self.connection_steps = [self._section_wrap(parent) for _ in range(3)]
+        bind = Card(self.connection_steps[0], b, title="第一步 · 绑定要守护的网络")
+        bind.pack(fill="x")
+        self.access_buttons = self._choice_row(bind.body, ACCESS_LABELS, lambda access: app.select_profile(access=access))
+        self.bound_name = self._surface_label(bind.body, bold=True, wrap=470)
+        self.bound_name.pack(fill="x", pady=(0, b.px(3)))
+        self.bound_details = self._surface_label(bind.body, muted=True, wrap=480)
+        self.bound_details.pack(fill="x")
+        binding_actions = self._surface_frame(bind.body)
+        binding_actions.pack(fill="x", pady=(b.px(8), 0))
+        self.bind_button = ModernButton(binding_actions, b, variant="secondary", height=32, command=app.bind_network)
+        self.bind_button.pack(side="left", padx=(0, b.px(10)))
+        self._surface_label(binding_actions, variable=app.binding_status, muted=True, wrap=250).pack(side="left")
 
-        account = Card(self._section_wrap(parent, bottom=22), b, title="校园网账号",
-                       subtitle="使用统一身份认证账号，凭据保存在本机 Windows 凭据管理器。")
+        portal = Card(self.connection_steps[1], b, title="第二步 · 选择认证方式")
+        portal.pack(fill="x")
+        self.auth_buttons = self._choice_row(portal.body, AUTH_LABELS, lambda auth: app.select_profile(authentication=auth))
+        self.auth_hint = self._surface_label(portal.body, muted=True, wrap=475)
+        self.auth_hint.pack(fill="x", pady=(0, b.px(10)))
+        self.entry_box = self._surface_frame(portal.body)
+        self.entry_url = self._labeled_entry_pack(self.entry_box, "官方登录页网址", app.vars["entry_url"], mono=True)
+
+        self.portal_checks = self._surface_frame(portal.body)
+        self.portal_checks.pack(fill="x")
+        self.verify_button = ModernButton(self.portal_checks, b, variant="primary", height=33, command=app.verify_page)
+        self.verify_button.pack(anchor="w")
+        self.page_summary_lbl = self._surface_label(self.portal_checks, variable=app.page_var, bold=True, wrap=470)
+        self.page_summary_lbl.pack(fill="x", pady=(b.px(8), b.px(3)))
+        self._surface_label(self.portal_checks, variable=app.page_detail_var, muted=True, wrap=470).pack(fill="x")
+        self.verify_progress = SmoothProgressBar(self.portal_checks, b)
+        self.probes_check = ModernCheckbutton(
+            self.portal_checks, b, text="已验证连通性探测",
+            subtitle="请确认登录前检查会失败或跳转，登录后配置的检查网址均可正常访问。",
+            variable=app.probes_var,
+        )
+        report_bar = self._surface_frame(self.portal_checks)
+        report_bar.pack(fill="x", pady=(b.px(5), 0))
+        self.report_button = ModernButton(report_bar, b, text="打开诊断报告目录", variant="ghost", height=29,
+                                          font_size=8, command=app.open_reports)
+        self.report_button.pack(side="right")
+        self._surface_label(report_bar, variable=app.report_var, muted=True, wrap=275).pack(side="left")
+
+        self.advanced_button = ModernButton(portal.body, b, variant="secondary", height=30, command=self.toggle_advanced)
+        self.advanced_button.pack(anchor="w", pady=(b.px(8), 0))
+        self.advanced_box = self._surface_frame(portal.body)
+        self.advanced_open = False
+        self.srun_advanced = self._surface_frame(self.advanced_box)
+        self.srun_entry_url = self._labeled_entry_pack(self.srun_advanced, "深澜入口地址", app.vars["entry_url"], mono=True)
+        self.generic_advanced = self._surface_frame(self.advanced_box)
+        self.advanced_entries = []
+        for label, name in (
+            ("可信站点源（留空则采用登录页所在站点）", "portal_origin"),
+            ("登录页认证路径", "auth_path"), ("账号输入框选择器", "username_selector"),
+            ("密码输入框选择器", "password_selector"), ("登录按钮选择器", "submit_selector"),
+        ):
+            self.advanced_entries.append(self._labeled_entry_pack(self.generic_advanced, label, app.vars[name], mono=True))
+
+        self._surface_label(self.generic_advanced, "连通性检查网址", bold=True).pack(anchor="w", pady=(b.px(4), 0))
+        probes = self._surface_frame(self.generic_advanced)
+        probes.pack(fill="x", pady=(b.px(4), b.px(8)))
+        for column, (label, weight) in enumerate((("网址", 5), ("预期状态", 1), ("预期正文（HTTP 必填）", 3))):
+            probes.columnconfigure(column, weight=weight)
+            self._surface_label(probes, label, muted=True, wrap=120).grid(row=0, column=column, sticky="w")
+        for row, fields in enumerate(app.probe_rows, 1):
+            for column, variable in enumerate(fields):
+                control = StyledEntry(probes, b, variable, mono=True, font_size=8)
+                control.entry.configure(width=(22, 5, 13)[column])
+                control.grid(row=row, column=column, sticky="ew", padx=(0, b.px(5)), pady=(b.px(4), 0))
+                self.advanced_entries.append(control)
+        self.data_dir_button = ModernButton(self.generic_advanced, b, text="打开 config.json 所在目录",
+                                            variant="ghost", height=30, command=app.open_data_dir)
+        self.data_dir_button.pack(anchor="w")
+
+        account = Card(self.connection_steps[2], b, title="第三步 · 账号与开启")
         account.pack(fill="x")
-        self.wired_saved_account = tk.Frame(account.body, bd=0, highlightthickness=0)
-        self.wired_account_label = tk.Label(self.wired_saved_account, font=ui_font(9), anchor="w", justify="left")
-        self.wired_account_label.pack(fill="x", pady=(0, b.px(6)))
-        self.wired_account_picker = ttk.Combobox(self.wired_saved_account, state="readonly",
-                                                values=(_USE_SAVED_ACCOUNT, _CHANGE_WIRED_ACCOUNT),
-                                                width=22, font=ui_font(9), style="Wired.TCombobox")
-        self.wired_account_picker.pack(anchor="w")
-        self.wired_account_picker.bind("<<ComboboxSelected>>", self._select_wired_account)
-        b.register(self._apply_wired_account_theme)
+        self.account_label = self._surface_label(account.body, bold=True, wrap=470)
+        self.account_label.pack(fill="x")
+        self.account_switch = ModernButton(account.body, b, variant="ghost", height=30,
+                                           command=lambda: app.change_credentials(not app.changing_credentials))
+        self.account_switch.pack(anchor="w")
+        self.account_fields = self._surface_frame(account.body)
+        for column in range(2):
+            self.account_fields.columnconfigure(column, weight=1, uniform="account")
+        self.account_input = self._labeled_entry(self.account_fields, "账号", app.username, row=0, col=0, padx=(0, b.px(8)))
+        self.password_entry = self._labeled_entry(self.account_fields, "密码", app.password, row=0, col=1,
+                                                 show="●", password_toggle=True)
+        self.connection_actions = self._surface_frame(account.body)
+        self.connection_actions.pack(fill="x", pady=(b.px(12), 0))
+        self.connection_toggle = ModernButton(self.connection_actions, b, icon="shield", variant="primary", height=36)
+        self.connection_toggle.pack(side="left", padx=(0, b.px(8)))
+        self.connection_save = ModernButton(self.connection_actions, b, text="仅保存设置（暂不开启）",
+                                            variant="secondary", height=36, command=app.save_connection)
+        self.connection_save.pack(side="left")
+        self.pause_to_edit = ModernButton(self.connection_actions, b, text="暂停自动重连", variant="secondary",
+                                          height=36, command=app.pause)
+        self.connection_notice = self._surface_label(account.body, muted=True, wrap=470)
+        self.connection_notice.pack(fill="x", pady=(b.px(5), 0))
 
-        inputs = tk.Frame(account.body, bd=0, highlightthickness=0)
-        self.wired_inputs = inputs
-        inputs.columnconfigure(0, weight=1, uniform="wired-credentials")
-        inputs.columnconfigure(1, weight=1, uniform="wired-credentials")
-        b.register(lambda p: inputs.configure(bg=p.surface))
-        for index, (label, variable, mask) in enumerate((
-            ("账号", self.app.wired_username, ""), ("密码", self.app.wired_password, "●"),
-        )):
-            pad = (0, b.px(10)) if index == 0 else (0, 0)
-            field_label = tk.Label(inputs, text=label, font=ui_font(9, "bold"), anchor="w")
-            field_label.grid(row=0, column=index, sticky="w", padx=pad, pady=(0, b.px(4)))
-            b.register(lambda p, label=field_label: label.configure(bg=p.surface, fg=p.text))
-            field = StyledEntry(inputs, b, variable, show=mask)
-            field.grid(row=1, column=index, sticky="ew", padx=pad)
-            if index == 0:
-                self.wired_username_entry = field.entry
-            else:
-                self.wired_password_entry = field.entry
-        self.wired_password_entry.bind("<Return>", lambda _e: self.wired_start_btn.invoke())
+    def open_connection_step(self, step):
+        self.switch_page("connect")
+        self.pages["connect"].scroll_to(self.connection_steps[step])
 
-        actions = tk.Frame(account.body, bd=0, highlightthickness=0)
-        actions.pack(fill="x")
-        self.wired_actions = actions
-        b.register(lambda p: actions.configure(bg=p.surface))
-        self.wired_start_btn = ModernButton(actions, b, text="保存账号并启用", icon="shield",
-                                             variant="primary", command=self.app.resume_wired)
-        self.wired_start_btn.pack(side="left", padx=(0, b.px(8)))
-        self.wired_pause_btn = ModernButton(actions, b, text="暂停守护", variant="secondary", command=self.app.pause)
-        self.wired_pause_btn.pack(side="left")
-        state_label = tk.Label(account.body, textvariable=self.app.wired_state_var, font=ui_font(9),
-                               anchor="w", justify="left", wraplength=b.px(480))
-        state_label.pack(fill="x", pady=(b.px(10), 0))
-        b.register(lambda p: state_label.configure(bg=p.surface, fg=p.text_secondary))
-        self.refresh_wired_controls()
+    def toggle_advanced(self):
+        self.advanced_open = not self.advanced_open
+        self.refresh_connection()
 
-    def _apply_wired_account_theme(self, palette):
-        self.wired_saved_account.configure(bg=palette.surface)
-        self.wired_account_label.configure(bg=palette.surface, fg=palette.text)
-        self.app.ttk_style.configure("Wired.TCombobox", padding=self.binder.px(5),
-                                     foreground=palette.text, arrowcolor=palette.text,
-                                     background=palette.surface_alt)
-        self.app.ttk_style.map("Wired.TCombobox", fieldbackground=[("readonly", palette.input_bg)])
-
-    def _select_wired_account(self, _event):
-        changing = self.wired_account_picker.get() == _CHANGE_WIRED_ACCOUNT
-        self.app.change_wired_credentials(changing)
-        if self.app.wired_changing_credentials:
-            self.wired_password_entry.focus_set()
-
-    def refresh_wired_controls(self):
-        app = self.app
-        bound = app.wired_binding is not None
-        running = app.wired_enabled
-        status = app.last_guard_status if running else None
-        needs_action = status is not None and status.state in (
-            State.USER_ACTION, State.RESTORE_PENDING, State.PROXY_FAULT)
-        checking = app._wired_checking or app._switching
-        saved = app.wired_saved_username
-        editing = app.wired_changing_credentials or not saved
+    def refresh_connection(self):
+        app, b = self.app, self.binder
+        access, auth = app.profiles.access, app.profiles.authentication
+        busy, enabled = app.connection_busy, app.active_enabled
+        state = "disabled" if busy or enabled else "normal"
+        labels = {**ACCESS_LABELS, **AUTH_LABELS}
+        for key, button in (*self.access_buttons.items(), *self.auth_buttons.items()):
+            selected = key in (access, auth)
+            button.configure(text=f"✓ {labels[key]}" if selected else labels[key],
+                             variant="primary" if selected else "secondary", state=state)
+        binding = app.profiles.binding
+        ready = binding.ready(access)
+        snapshot = self._network_snapshot
+        adapter = snapshot.alias if snapshot and snapshot.guid == binding.guid else ""
+        name = binding.ssid if access == "wifi" else binding.alias or adapter or "有线网卡"
+        self.bound_name.configure(text=f"已绑定：{name}" if ready else "尚未绑定网络")
+        if ready and access == "wired":
+            gateway = "网关已确认" if snapshot and snapshot.connected and app.config.target(snapshot) else "已记录网关"
+            self.bound_name.configure(text=f"已绑定：{name} · {gateway}")
+        self.bound_details.configure(text=f"网卡标识 {binding.guid}" if ready else "")
+        self.bind_button.configure(text="读取并绑定当前 Wi-Fi" if access == "wifi" else "检测并绑定有线网口", state=state)
+        self.auth_hint.configure(text={
+            "srun": "使用内置深澜登录方式。首次使用时，请先检查登录页。",
+            "telecom": "填写这条网络实际弹出的电信登录网址，再验证登录表单。账号单独保存。",
+            "custom": "填写登录页或同站点入口的完整网址。",
+        }[auth])
+        if auth == "srun":
+            self.generic_advanced.pack_forget()
+            self.entry_box.pack_forget()
+            self.srun_advanced.pack(fill="x")
+            self.probes_check.pack_forget()
+        else:
+            self.srun_advanced.pack_forget()
+            self.generic_advanced.pack(fill="x")
+            self.entry_box.pack(before=self.portal_checks, fill="x")
+            if not self.probes_check.winfo_manager():
+                self.probes_check.pack(fill="x", pady=(b.px(6), 0))
+        self.advanced_button.configure(text="收起高级设置 ▴" if self.advanced_open else "高级设置 ▾")
+        if self.advanced_open:
+            self.advanced_box.pack(fill="x", pady=(b.px(8), 0))
+        else:
+            self.advanced_box.pack_forget()
+        self.verify_button.configure(
+            text="正在检查…" if app.verify_running else
+                 "检查门户连通性" if auth == "srun" else "验证登录页（不提交）",
+            state=state if ready else "disabled",
+        )
+        if app.verify_running:
+            self.verify_progress.pack(fill="x", pady=(b.px(6), 0))
+        else:
+            self.verify_progress.pack_forget()
+        self.probes_check.set_enabled(state == "normal")
+        for entry in (self.entry_url, self.srun_entry_url, *self.advanced_entries, self.account_input, self.password_entry):
+            entry.entry.configure(state=state)
+        saved = app.saved_username
+        self.account_label.configure(text=f"当前已保存账号：{saved} · 密码已加密保存在本机"
+                                     if saved else "尚未保存账号密码")
+        self.account_switch.configure(text="使用已保存账号" if app.changing_credentials else "更换账号或密码",
+                                      state=state)
         if saved:
-            if not self.wired_saved_account.winfo_manager():
-                self.wired_saved_account.pack(fill="x", pady=(0, self.binder.px(12)), before=self.wired_actions)
-            self.wired_account_label.configure(text=f"当前账号：{saved} · 密码已保存")
-            self.wired_account_picker.set(_CHANGE_WIRED_ACCOUNT if editing else _USE_SAVED_ACCOUNT)
-            self.wired_account_picker.configure(state="disabled" if checking else "readonly")
+            self.account_switch.pack(before=self.connection_actions, anchor="w")
         else:
-            self.wired_saved_account.pack_forget()
-        if editing and not self.wired_inputs.winfo_manager():
-            self.wired_inputs.pack(fill="x", pady=(0, self.binder.px(12)), before=self.wired_actions)
-        elif not editing:
-            self.wired_inputs.pack_forget()
-        self.wired_bind_btn.configure(
-            state="disabled" if checking or running else "normal",
-            text="正在检查…" if app._wired_checking else "重新检查并绑定" if bound else "检查并绑定",
-        )
-        if running:
-            text = "恢复有线守护" if needs_action else "守护已启用"
+            self.account_switch.pack_forget()
+        if not enabled and (not saved or app.changing_credentials):
+            self.account_fields.pack(before=self.connection_actions, fill="x", pady=(b.px(4), 0))
         else:
-            text = "保存账号并启用" if editing else "启用有线守护"
-        self.wired_start_btn.configure(text=text, state="normal" if bound and not checking and (
-            not running or needs_action
-        ) else "disabled")
-        self.wired_pause_btn.configure(state="normal" if running else "disabled")
-        for entry in (self.wired_username_entry, self.wired_password_entry):
-            entry.configure(state="normal" if bound and not running and not checking else "disabled")
-        if status and status.state == State.ONLINE:
-            self.wired_status_pill.set("在线守护中", "success")
-        elif needs_action:
-            self.wired_status_pill.set("需要处理", "warning")
-        elif running:
-            self.wired_status_pill.set("守护已启用", "accent")
-        elif bound:
-            self.wired_status_pill.set("已绑定", "neutral")
+            self.account_fields.pack_forget()
+        if not app.password.get():
+            self.password_entry.set_password_hidden(True)
+        button, command, variant = self._reconnect_action(app.last_guard_status, from_form=True)
+        self.connection_toggle.configure(text=button, command=command, variant=variant,
+                                          state="disabled" if busy else "normal")
+        self.connection_save.configure(state=state)
+        if button == "恢复自动重连":
+            self.connection_save.pack_forget()
+            self.pause_to_edit.pack(side="left")
         else:
-            self.wired_status_pill.set("未绑定", "neutral")
+            self.pause_to_edit.pack_forget()
+            self.connection_save.pack(side="left")
+        self.connection_notice.configure(text="暂停自动重连后可以修改连接设置。" if enabled else app.connection_message)
 
-    # ------------------------------------------------------------------
-    # Page 2: Portal & Calibration
-    # ------------------------------------------------------------------
-    def _build_portal_page(self, parent):
-        b = self.binder
-        self._page_header(parent, "门户与探测校准", "绑定目标 Wi-Fi、填写官方认证入口，并在不提交密码的情况下验证登录控件。")
-
-        # Card 1: Network Binding
-        w1 = self._section_wrap(parent)
-        c1 = Card(w1, b, title="目标网络绑定", subtitle="仅在已绑定的 WLAN 与网卡下工作，避免误入公共热点门户")
-        c1.pack(fill="x")
-        ModernButton(
-            c1.header_right, b, text="读取并绑定当前 WLAN", icon="wifi", variant="primary", height=32, command=self.app.bind_network,
-        ).pack()
-
-        net_grid = tk.Frame(c1.body, bd=0, highlightthickness=0)
-        net_grid.pack(fill="x")
-        net_grid.columnconfigure(0, weight=1, uniform="netb")
-        net_grid.columnconfigure(1, weight=1, uniform="netb")
-        b.register(lambda p: net_grid.configure(bg=p.surface))
-
-        self._labeled_entry(net_grid, "目标 Wi-Fi (SSID)", self.app.vars["ssid"], row=0, col=0, padx=(0, b.px(10)))
-        self._labeled_entry(net_grid, "目标网卡 GUID", self.app.vars["interface_guid"], mono=True, row=0, col=1)
-
-        # Card 2: Official Portal Origin & Path
-        w2 = self._section_wrap(parent)
-        c2 = Card(w2, b, title="官方认证入口", subtitle="将示例 portal.example 替换为官方站点，勿填微软 /redirect 或含临时 session 参数的链接")
-        c2.pack(fill="x")
-
-        origin_wrap = tk.Frame(c2.body, bd=0, highlightthickness=0)
-        origin_wrap.pack(fill="x", pady=(0, b.px(10)))
-        b.register(lambda p: origin_wrap.configure(bg=p.surface))
-
-        origin_hdr = tk.Frame(origin_wrap, bd=0, highlightthickness=0)
-        origin_hdr.pack(fill="x", pady=(0, b.px(4)))
-        origin_lbl = tk.Label(origin_hdr, text="可信认证站点（协议与主机，必要时含端口）", font=ui_font(9, "bold"), anchor="w")
-        origin_lbl.pack(side="left")
-        b.register(lambda p: (origin_hdr.configure(bg=p.surface), origin_lbl.configure(bg=p.surface, fg=p.text)))
-        self.scheme_pill = StatusPill(origin_hdr, b, "HTTP 明文", "warning", font_size=8)
-        self.scheme_pill.pack(side="right")
-
-        StyledEntry(origin_wrap, b, self.app.vars["portal_origin"], mono=True).pack(fill="x")
-        self.app.vars["portal_origin"].trace_add("write", lambda *_a: self._update_scheme_pill())
-        self._update_scheme_pill()
-
-        url_grid = tk.Frame(c2.body, bd=0, highlightthickness=0)
-        url_grid.pack(fill="x")
-        url_grid.columnconfigure(0, weight=2)
-        url_grid.columnconfigure(1, weight=1)
-        b.register(lambda p: url_grid.configure(bg=p.surface))
-
-        self._labeled_entry(url_grid, "认证参考地址（同源稳定入口）", self.app.vars["entry_url"], mono=True, row=0, col=0, padx=(0, b.px(10)))
-        self._labeled_entry(url_grid, "认证流程路径（非自助页）", self.app.vars["auth_path"], mono=True, row=0, col=1)
-
-        # Card 3: Selectors & Verification Runner
-        w3 = self._section_wrap(parent)
-        c3 = Card(w3, b, title="登录控件定位与页面检查", subtitle="支持同源 iframe 与 CAS 弹窗；检查全程后台运行，绝不填写或提交密码")
-        c3.pack(fill="x")
-
-        self._labeled_entry_pack(c3.body, "用户名定位规则", self.app.vars["username_selector"], mono=True)
-        self._labeled_entry_pack(c3.body, "密码定位规则", self.app.vars["password_selector"], mono=True)
-        self._labeled_entry_pack(c3.body, "登录按钮定位规则", self.app.vars["submit_selector"], mono=True, pady_bottom=14)
-
-        runner = tk.Frame(c3.body, bd=0, highlightthickness=1)
-        runner.pack(fill="x")
-        runner_inner = tk.Frame(runner, bd=0, highlightthickness=0)
-        runner_inner.pack(fill="x", padx=b.px(14), pady=b.px(14))
-
-        action_bar = tk.Frame(runner_inner, bd=0, highlightthickness=0)
-        action_bar.pack(fill="x")
-
-        b.register(lambda p: (
-            runner.configure(bg=p.surface_alt, highlightbackground=p.border, highlightcolor=p.border),
-            runner_inner.configure(bg=p.surface_alt),
-            action_bar.configure(bg=p.surface_alt),
-        ))
-
-        self.app.verify_button = ModernButton(
-            action_bar, b, text="验证登录页面（不提交）", icon="shield", variant="primary", height=34, bold=True, command=self.app.verify_page,
-        )
-        self.app.verify_button.pack(side="left", padx=(0, b.px(8)))
-
-        self.app.report_button = ModernButton(
-            action_bar, b, text="打开检查报告文件夹", icon="folder", variant="secondary", height=34, command=self.app.open_reports,
-        )
-        self.app.report_button.pack(side="left", padx=(0, b.px(8)))
-
-        ModernButton(
-            action_bar, b, text="查看报告详情", variant="ghost", height=34, command=lambda: self.switch_page("reports"),
-        ).pack(side="left")
-
-        self.app.verify_progress = SmoothProgressBar(runner_inner, b, height=7)
-        self.app.verify_progress.pack(fill="x", pady=(b.px(12), b.px(10)))
-
-        self.page_summary_lbl = tk.Label(
-            runner_inner, textvariable=self.app.page_var, font=ui_font(9, "bold"), anchor="w", justify="left", wraplength=b.px(610),
-        )
-        self.page_summary_lbl.pack(anchor="w")
-
-        self.page_detail_lbl = tk.Label(
-            runner_inner, textvariable=self.app.page_detail_var, font=ui_font(8), anchor="w", justify="left", wraplength=b.px(610),
-        )
-        self.page_detail_lbl.pack(anchor="w", pady=(b.px(3), 0))
-
-        self.report_note_lbl = tk.Label(
-            runner_inner, textvariable=self.app.report_var, font=ui_font(8), anchor="w", justify="left", wraplength=b.px(610),
-        )
-        self.report_note_lbl.pack(anchor="w", pady=(b.px(4), 0))
-
-        def apply_runner(p: ThemePalette):
-            self.page_summary_lbl.configure(bg=p.surface_alt, fg=p.text)
-            self.page_detail_lbl.configure(bg=p.surface_alt, fg=p.text_secondary)
-            self.report_note_lbl.configure(bg=p.surface_alt, fg=p.text_muted)
-        b.register(apply_runner)
-
-        # Card 4: Connectivity Probes & Confirmation
-        w4 = self._section_wrap(parent)
-        c4 = Card(w4, b, title="连通性探测确认", subtitle="全部探测点通过才判定在线；HTTP 必须校验精确正文，HTTPS 校验完整证书")
-        c4.pack(fill="x")
-        ModernButton(
-            c4.header_right, b, text="打开配置目录", icon="folder", variant="secondary", height=30, font_size=8, command=self.app.open_data_dir,
-        ).pack()
-
-        self.probes_list_box = tk.Frame(c4.body, bd=0, highlightthickness=0)
-        self.probes_list_box.pack(fill="x", pady=(0, b.px(12)))
-        b.register(lambda p: self.probes_list_box.configure(bg=p.surface))
-        self.render_probes_list()
-
+    def _build_settings_page(self, parent):
+        app, b = self.app, self.binder
+        self._page_header(parent, "代理与设置", "这里的设置适用于所有接入方式和认证方式。")
+        proxy = Card(self._section_wrap(parent), b, title="Clash 与系统代理")
+        proxy.pack(fill="x")
         ModernCheckbutton(
-            c4.body,
-            b,
-            text="我已按说明验证探测地址：认证前受限、认证后可达",
-            subtitle="探测地址可在 config.json 中配置；更改后需重新完成认证前后验证。",
-            variable=self.app.probes_var,
-        ).pack(fill="x")
+            proxy.body, b, text="重连时若打不开登录页，允许临时绕过系统代理或关闭 Clash TUN，完成后自动还原",
+            subtitle="调整前会加密记录原状态。登录成功、失败或退出时，程序都会优先还原。",
+            variable=app.adjust_var,
+        ).pack(fill="x", pady=(0, b.px(12)))
+        self._surface_label(proxy.body, "Clash 配置文件路径", bold=True).pack(anchor="w")
+        self._surface_label(proxy.body, "留空时使用 Clash Verge 的 clash-verge.yaml。", muted=True).pack(anchor="w")
+        row = self._surface_frame(proxy.body)
+        row.pack(fill="x", pady=(b.px(5), 0))
+        ModernButton(row, b, text="恢复默认", variant="ghost", height=34,
+                     command=lambda: app.clash_path_var.set("")).pack(side="right")
+        ModernButton(row, b, text="选择文件…", variant="secondary", height=34,
+                     command=self._browse_clash_yaml).pack(side="right", padx=(0, b.px(5)))
+        StyledEntry(row, b, app.clash_path_var, mono=True).pack(side="left", fill="x", expand=True, padx=(0, b.px(8)))
 
-        # Bottom Save / Enable Bar
-        footer = self._section_wrap(parent, bottom=24)
-        bar = tk.Frame(footer, bd=0, highlightthickness=0)
-        bar.pack(fill="x")
-        b.register(lambda p: bar.configure(bg=p.bg))
-        ModernButton(bar, b, text="保存设置（仍暂停）", variant="secondary", height=36, command=self.app.save_settings).pack(side="left", padx=(0, b.px(10)))
-        ModernButton(bar, b, text="启用 Wi-Fi 守护", icon="shield", variant="primary", height=36, bold=True, command=self.app.resume_wifi).pack(side="left")
-
-    def _update_scheme_pill(self):
-        url = self.app.vars["portal_origin"].get().strip().lower()
-        if url.startswith("https://"):
-            self.scheme_pill.set("HTTPS 加密站点", "success")
-        elif url.startswith("http://"):
-            self.scheme_pill.set("HTTP 明文提示", "warning")
-        else:
-            self.scheme_pill.set("待填写完整协议", "neutral")
-
-    def render_probes_list(self):
-        b = self.binder
-        for child in self.probes_list_box.winfo_children():
-            child.destroy()
-        for spec in self.app.config.probes:
-            row = tk.Frame(self.probes_list_box, bd=0, highlightthickness=1)
-            row.pack(fill="x", pady=b.px(3))
-            inner = tk.Frame(row, bd=0, highlightthickness=0)
-            inner.pack(fill="x", padx=b.px(10), pady=b.px(8))
-            scheme = urlsplit(spec.url).scheme.upper() or "URL"
-            tag = tk.Label(inner, text=scheme, font=ui_font(8, "bold", mono=True), padx=b.px(6), pady=b.px(2))
-            tag.pack(side="left", padx=(0, b.px(8)))
-            url_lbl = tk.Label(inner, text=spec.url, font=ui_font(8, mono=True), anchor="w")
-            url_lbl.pack(side="left", fill="x", expand=True)
-            exp_text = f"HTTP {spec.status}" + (f" · 正文=\"{spec.body}\"" if spec.body is not None else " · 证书校验")
-            exp_lbl = tk.Label(inner, text=exp_text, font=ui_font(8), anchor="e")
-            exp_lbl.pack(side="right")
-
-            def apply_row(p: ThemePalette, row=row, inner=inner, tag=tag, url_lbl=url_lbl, exp_lbl=exp_lbl, scheme=scheme):
-                row.configure(bg=p.surface_alt, highlightbackground=p.border, highlightcolor=p.border)
-                inner.configure(bg=p.surface_alt)
-                if scheme == "HTTPS":
-                    tag.configure(bg=p.success_soft, fg=p.success_text)
-                else:
-                    tag.configure(bg=p.accent_soft, fg=p.accent_text)
-                url_lbl.configure(bg=p.surface_alt, fg=p.text)
-                exp_lbl.configure(bg=p.surface_alt, fg=p.text_muted)
-            b.register(apply_row)
-
-    # ------------------------------------------------------------------
-    # Page 3: Credentials & Proxy Policy
-    # ------------------------------------------------------------------
-    def _build_security_page(self, parent):
-        b = self.binder
-        self._page_header(parent, "凭据与代理协同", "管理本机 Windows 凭据存储、Clash 本地控制路径及运行检测节奏。")
-
-        # Card 1: Windows Credential Vault
-        w1 = self._section_wrap(parent)
-        c1 = Card(w1, b, title="Windows 凭据管理器", subtitle="账号密码仅写入 Windows 凭据管理器 (InternetGuard/portal)，绝不落盘到配置或日志")
-        c1.pack(fill="x")
-
-        notice = tk.Frame(c1.body, bd=0, highlightthickness=1)
-        notice.pack(fill="x", pady=(0, b.px(12)))
-        notice_lbl = tk.Label(
-            notice,
-            text="安全边界：保存成功后密码框会自动清空，空白输入框不代表已保存密码被删除；程序不会使用明文回退文件。",
-            font=ui_font(8),
-            anchor="w",
-            justify="left",
-            wraplength=b.px(610),
-        )
-        notice_lbl.pack(fill="x", padx=b.px(12), pady=b.px(9))
-        b.register(lambda p: (
-            notice.configure(bg=p.accent_soft, highlightbackground=p.border, highlightcolor=p.border),
-            notice_lbl.configure(bg=p.accent_soft, fg=p.accent_text),
-        ))
-
-        cred_grid = tk.Frame(c1.body, bd=0, highlightthickness=0)
-        cred_grid.pack(fill="x")
-        cred_grid.columnconfigure(0, weight=1, uniform="cred")
-        cred_grid.columnconfigure(1, weight=1, uniform="cred")
-        b.register(lambda p: cred_grid.configure(bg=p.surface))
-
-        self._labeled_entry(cred_grid, "账号", self.app.username, row=0, col=0, padx=(0, b.px(10)))
-        self._labeled_entry(cred_grid, "密码", self.app.password, show="●", password_toggle=True, row=0, col=1)
-
-        cred_act = tk.Frame(c1.body, bd=0, highlightthickness=0)
-        cred_act.pack(fill="x", pady=(b.px(14), 0))
-        b.register(lambda p: cred_act.configure(bg=p.surface))
-
-        ModernButton(
-            cred_act, b, text="保存凭据", icon="key", variant="primary", height=34, bold=True, command=self.app.save_credentials,
-        ).pack(side="left", padx=(0, b.px(12)))
-
-        self.cred_status_lbl = tk.Label(cred_act, textvariable=self.app.cred_status_var, font=ui_font(8), anchor="w")
-        self.cred_status_lbl.pack(side="left", fill="x", expand=True)
-        b.register(lambda p: self.cred_status_lbl.configure(bg=p.surface, fg=p.text_secondary))
-
-        # Card 2: Proxy & Clash Coordination
-        w2 = self._section_wrap(parent)
-        c2 = Card(w2, b, title="代理与 Clash TUN 协同", subtitle="调整前写入 Windows DPAPI 加密事务日志，成功、失败或退出都会优先恢复原状")
-        c2.pack(fill="x")
-
-        ModernCheckbutton(
-            c2.body,
-            b,
-            text="允许必要时临时关闭系统代理 / TUN，并恢复原状态",
-            subtitle="仅在直连探测失败且自动认证已启用时按需调整；严格校验 Clash 控制进程身份，只允许本地管道或回环端口。",
-            variable=self.app.adjust_var,
-        ).pack(fill="x", pady=(0, b.px(14)))
-
-        clash_row = tk.Frame(c2.body, bd=0, highlightthickness=0)
-        clash_row.pack(fill="x")
-        b.register(lambda p: clash_row.configure(bg=p.surface))
-        clash_lbl = tk.Label(clash_row, text="Clash 配置文件路径（留空则默认使用 Clash Verge 的 clash-verge.yaml）", font=ui_font(9, "bold"), anchor="w")
-        clash_lbl.pack(anchor="w", pady=(0, b.px(4)))
-        b.register(lambda p: clash_lbl.configure(bg=p.surface, fg=p.text))
-
-        clash_input_row = tk.Frame(clash_row, bd=0, highlightthickness=0)
-        clash_input_row.pack(fill="x")
-        b.register(lambda p: clash_input_row.configure(bg=p.surface))
-        StyledEntry(clash_input_row, b, self.app.clash_path_var, mono=True).pack(side="left", fill="x", expand=True, padx=(0, b.px(8)))
-        ModernButton(clash_input_row, b, text="选择文件…", variant="secondary", height=34, command=self._browse_clash_yaml).pack(side="left", padx=(0, b.px(6)))
-        ModernButton(clash_input_row, b, text="清空默认", variant="ghost", height=34, command=lambda: self.app.clash_path_var.set("")).pack(side="left")
-
-        # Card 3: Timing Policy
-        w3 = self._section_wrap(parent)
-        c3 = Card(w3, b, title="检测节奏与重试参数", subtitle="修改这些运行参数不会使已验证的页面规则或探测确认失效")
-        c3.pack(fill="x")
-
-        timing_grid = tk.Frame(c3.body, bd=0, highlightthickness=0)
-        timing_grid.pack(fill="x")
-        for col in range(3):
-            timing_grid.columnconfigure(col, weight=1, uniform="timing")
-        b.register(lambda p: timing_grid.configure(bg=p.surface))
-
-        self._labeled_entry(timing_grid, "检测间隔（秒，5-300）", self.app.interval_var, mono=True, row=0, col=0, padx=(0, b.px(10)))
-        self._labeled_entry(timing_grid, "连续失败阈值（1-10）", self.app.threshold_var, mono=True, row=0, col=1, padx=(0, b.px(10)))
-        self._labeled_entry(timing_grid, "单次认证超时（秒，10-120）", self.app.auth_timeout_var, mono=True, row=0, col=2)
-
-        footer = self._section_wrap(parent, bottom=24)
-        bar = tk.Frame(footer, bd=0, highlightthickness=0)
-        bar.pack(fill="x")
-        b.register(lambda p: bar.configure(bg=p.bg))
-        ModernButton(bar, b, text="保存设置（仍暂停）", variant="secondary", height=36, command=self.app.save_settings).pack(side="left", padx=(0, b.px(10)))
-        ModernButton(bar, b, text="启用 Wi-Fi 守护", icon="shield", variant="primary", height=36, bold=True, command=self.app.resume_wifi).pack(side="left")
+        timing = Card(self._section_wrap(parent), b, title="检测频率与重试策略")
+        timing.pack(fill="x")
+        for label, variable in (
+            ("网络检测间隔（秒，5–300）", app.interval_var),
+            ("连续几次检测失败后触发重连（1–10）", app.threshold_var),
+            ("单次登录最长等待时间（秒，10–120）", app.auth_timeout_var),
+        ):
+            entry = self._labeled_entry_pack(timing.body, label, variable, mono=True)
+            entry.entry.configure(width=10)
+        actions = self._surface_frame(timing.body)
+        actions.pack(fill="x", pady=(b.px(5), 0))
+        self.settings_save = ModernButton(actions, b, text="保存设置", variant="primary", height=34, command=app.save_settings)
+        self.settings_save.pack(side="left", padx=(0, b.px(8)))
+        self._surface_label(actions, variable=app.settings_status, muted=True, wrap=350).pack(side="left", fill="x")
 
     def _browse_clash_yaml(self):
         selected = filedialog.askopenfilename(
@@ -892,7 +842,7 @@ class PortalRelinkUI:
     # ------------------------------------------------------------------
     def _build_reports_page(self, parent):
         b = self.binder
-        self._page_header(parent, "检查报告与运行动态", "查看脱敏后的本机页面检查报告（仅含安全结构与规则匹配计数）及守护状态动态。")
+        self._page_header(parent, "诊断与日志", "手动打开登录页会暂停自动重连，方便你登录或完成验证码。")
 
         # Top Action Card
         w1 = self._section_wrap(parent)
@@ -902,10 +852,10 @@ class PortalRelinkUI:
         bar.pack(fill="x")
         b.register(lambda p: bar.configure(bg=p.surface))
 
-        ModernButton(bar, b, text="刷新报告", icon="refresh", variant="primary", height=32, command=self.refresh_reports_list).pack(side="left", padx=(0, b.px(8)))
-        ModernButton(bar, b, text="打开检查报告文件夹", icon="folder", variant="secondary", height=32, command=self.app.open_reports).pack(side="left", padx=(0, b.px(8)))
-        ModernButton(bar, b, text="打开日志文件夹", icon="folder", variant="secondary", height=32, command=self.app.open_logs).pack(side="left", padx=(0, b.px(8)))
-        ModernButton(bar, b, text="人工登录", variant="secondary", height=32, command=self.app.manual).pack(side="left")
+        ModernButton(bar, b, text="刷新列表", icon="refresh", variant="primary", height=32, command=self.refresh_reports_list).pack(side="left", padx=(0, b.px(8)))
+        ModernButton(bar, b, text="打开诊断报告目录", icon="folder", variant="secondary", height=32, command=self.app.open_reports).pack(side="left", padx=(0, b.px(8)))
+        ModernButton(bar, b, text="打开日志目录", icon="folder", variant="secondary", height=32, command=self.app.open_logs).pack(side="left", padx=(0, b.px(8)))
+        ModernButton(bar, b, text="手动打开登录页", variant="secondary", height=32, command=self.app.manual).pack(side="left")
 
         # Reports Browser + Detail Viewer
         w2 = self._section_wrap(parent)
@@ -915,13 +865,13 @@ class PortalRelinkUI:
         split.columnconfigure(1, weight=3, uniform="rep")
         b.register(lambda p: split.configure(bg=p.bg))
 
-        list_card = Card(split, b, title="最近检查报告", subtitle="最多保留 50 份 / 7 天")
+        list_card = Card(split, b, title="检查报告列表")
         list_card.grid(row=0, column=0, sticky="nsew", padx=(0, b.px(8)))
         self.reports_list_box = tk.Frame(list_card.body, bd=0, highlightthickness=0)
         self.reports_list_box.pack(fill="both", expand=True)
         b.register(lambda p: self.reports_list_box.configure(bg=p.surface))
 
-        detail_card = Card(split, b, title="报告结构解析", subtitle="已由白名单脱敏，不含密码、Cookie 与原始网页")
+        detail_card = Card(split, b, title="报告详情")
         detail_card.grid(row=0, column=1, sticky="nsew", padx=(b.px(8), 0))
         self.report_detail_box = tk.Frame(detail_card.body, bd=0, highlightthickness=0)
         self.report_detail_box.pack(fill="both", expand=True)
@@ -929,7 +879,7 @@ class PortalRelinkUI:
 
         # Full Activity History Card
         w3 = self._section_wrap(parent, bottom=24)
-        hist_card = Card(w3, b, title="本次运行状态记录", subtitle="按时间倒序显示状态切换；详细轮转日志保存在本地 logs 目录")
+        hist_card = Card(w3, b, title="本次运行状态记录")
         hist_card.pack(fill="x")
         self.full_timeline_box = tk.Frame(hist_card.body, bd=0, highlightthickness=0)
         self.full_timeline_box.pack(fill="x")
@@ -941,28 +891,25 @@ class PortalRelinkUI:
             child.destroy()
         self.report_list_widgets.clear()
         directory = self.app.reports.directory
-        paths = []
-        if directory.exists():
-            paths = sorted(
-                (
-                    p for p in directory.iterdir()
-                    if p.is_file() and (p.name.startswith("inspection-") or p.name.startswith("srun-inspection-")) and p.name.endswith(".json")
-                ),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )[:12]
+        try:
+            paths = sorted((path for path in directory.glob("*inspection-*.json")
+                            if path.is_file() and path.name.startswith(("inspection-", "srun-inspection-"))),
+                           key=lambda path: path.name.split("inspection-", 1)[1], reverse=True)[:12]
+        except OSError:
+            paths = []
         self.report_items = paths
         if not paths:
             lbl = tk.Label(
                 self.reports_list_box,
-                text="暂无检查报告。可在“有线校园网”或“门户与校准”中发起检查。",
+                text="暂无检查报告。可以在“连接与认证”中检查登录页。",
                 font=ui_font(8),
                 anchor="w",
                 justify="left",
                 wraplength=b.px(210),
             )
             lbl.pack(anchor="w", pady=b.px(6))
-            b.register(lambda p, lbl=lbl: lbl.configure(bg=p.surface, fg=p.text_muted))
+            lbl.configure(bg=b.palette.surface, fg=b.palette.text_muted)
+            self.selected_report_path = None
             self._render_report_detail(None)
             return
 
@@ -971,14 +918,11 @@ class PortalRelinkUI:
 
         for path in paths:
             try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except Exception:
-                continue
-            outcome = data.get("outcome") or data.get("status") or "inspection_error"
-            label_text, tone = _OUTCOME_LABELS.get(outcome, (outcome, "neutral"))
-            created = str(data.get("created_utc", ""))[:19].replace("T", " ")
-            dur = data.get("duration_seconds")
-            meta_txt = f"{created} UTC · {dur}s" if dur is not None else f"{created} UTC · 有线检查"
+                data = _read_report(path)
+            except (OSError, ValueError):
+                data = {}
+            label_text, tone = report_conclusion(_report_code(data))
+            meta_txt = format_local_timestamp(data.get("created_utc"))
 
             row = tk.Frame(self.reports_list_box, bd=0, highlightthickness=1, cursor="hand2")
             row.pack(fill="x", pady=b.px(3))
@@ -1015,91 +959,64 @@ class PortalRelinkUI:
             item["meta"].configure(bg=bg, fg=p.text_muted)
 
     def _render_report_detail(self, path):
-        b = self.binder
-        for child in self.report_detail_box.winfo_children():
+        b, box = self.binder, self.report_detail_box
+        p = b.palette
+        for child in box.winfo_children():
             child.destroy()
-        if not path or not path.exists():
-            lbl = tk.Label(self.report_detail_box, text="选择左侧报告查看解析内容。", font=ui_font(8), anchor="w")
-            lbl.pack(anchor="w")
-            b.register(lambda p, lbl=lbl: lbl.configure(bg=p.surface, fg=p.text_muted))
+
+        def line(parent, text, *, bold=False, muted=False, surface=None, pad=2):
+            tk.Label(parent, text=text, font=ui_font(8, "bold" if bold else "normal"), justify="left", anchor="w",
+                     wraplength=b.px(268), bg=surface or p.surface, fg=p.text_muted if muted else p.text
+                     ).pack(anchor="w", pady=b.px(pad), fill="x")
+
+        if not path:
+            line(box, "选择左侧报告查看详情。", muted=True)
             return
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
-            lbl = tk.Label(self.report_detail_box, text="无法解析所选报告文件。", font=ui_font(8), anchor="w")
-            lbl.pack(anchor="w")
-            b.register(lambda p, lbl=lbl: lbl.configure(bg=p.surface, fg=p.danger))
+            data = _read_report(path)
+        except (OSError, ValueError):
+            line(box, "无法读取所选报告。", muted=True)
             return
 
-        outcome = data.get("outcome") or data.get("status") or ""
-        out_label, _ = _OUTCOME_LABELS.get(outcome, (outcome, "neutral"))
-        detail_code = data.get("detail", "")
-        detail_text = _DETAIL_LABELS.get(detail_code, detail_code or "无附加说明")
-        entry_source = "直连重定向 (network_redirect)" if data.get("entry_source") == "network_redirect" else (
-            "有线门户采集" if data.get("check") == "wired_srun_page_without_submission" else "未记录跳转入口"
-        )
-
-        summary_rows = [
-            ("报告文件", path.name),
-            ("检查结论", out_label),
-            ("附加说明", detail_text),
+        outcome = _report_code(data)
+        detail = data.get("detail")
+        source = data.get("entry_source")
+        entry_source = ("由系统联网检测重定向发现" if source == "network_redirect" else
+                        "由深澜官方入口获取" if source == "srun_entry" or
+                        data.get("check") == "wired_srun_page_without_submission" else "未记录")
+        duration = data.get("duration_seconds")
+        submitted = data.get("credentials_submitted")
+        for label, value in (
+            ("检查结论", report_conclusion(outcome)[0]),
+            ("附加说明", report_explanation(detail if isinstance(detail, str) and detail else outcome)),
             ("入口来源", entry_source),
-            ("耗时", f"{data.get('duration_seconds')} 秒" if "duration_seconds" in data else "--"),
-            ("是否提交凭据", "否（安全只读）" if not data.get("credentials_submitted") else "是"),
-        ]
-        for k, v in summary_rows:
-            row = tk.Frame(self.report_detail_box, bd=0, highlightthickness=0)
-            row.pack(fill="x", pady=b.px(2))
-            kl = tk.Label(row, text=k, font=ui_font(8), anchor="w")
-            kl.pack(side="left")
-            vl = tk.Label(row, text=v, font=ui_font(8, "bold"), anchor="e", justify="right", wraplength=b.px(210))
-            vl.pack(side="right")
-            b.register(lambda p, row=row, kl=kl, vl=vl: (
-                row.configure(bg=p.surface), kl.configure(bg=p.surface, fg=p.text_muted), vl.configure(bg=p.surface, fg=p.text)
-            ))
+            ("检查时间", format_local_timestamp(data.get("created_utc"))),
+            ("耗时", f"{duration} 秒" if type(duration) in (int, float) and 0 <= duration <= 86400 else "未记录"),
+            ("安全确认", "未提交账号密码" if submitted is False else "报告未确认"),
+        ):
+            line(box, f"{label}：{value}", bold=label == "检查结论")
 
-        frames = data.get("structure") or []
+        frames = sanitize_structure(data.get("structure"))
         if not frames:
-            empty = tk.Label(self.report_detail_box, text="\n本次检查未采集到可信框架内的表单结构。", font=ui_font(8), anchor="w", justify="left")
-            empty.pack(anchor="w", pady=(b.px(8), 0))
-            b.register(lambda p, empty=empty: empty.configure(bg=p.surface, fg=p.text_muted))
+            line(box, "本次检查未记录登录表单结构。", muted=True, pad=7)
             return
-
-        for idx, frame in enumerate(frames):
-            f_box = tk.Frame(self.report_detail_box, bd=0, highlightthickness=1)
-            f_box.pack(fill="x", pady=(b.px(10), 0))
-            f_in = tk.Frame(f_box, bd=0, highlightthickness=0)
-            f_in.pack(fill="x", padx=b.px(10), pady=b.px(8))
-            f_title = f"框架 #{idx + 1} · {frame.get('frame_kind', 'main')} · {frame.get('frame_path', '')}"
-            f_match = "认证路径匹配 ✓" if frame.get("auth_path_matches") else "非认证路径"
-            hdr = tk.Label(f_in, text=f"{f_title} ({f_match})", font=ui_font(8, "bold"), anchor="w", wraplength=b.px(320), justify="left")
-            hdr.pack(anchor="w")
-
-            rules = frame.get("rule_matches", {})
-            rule_parts = []
-            for role, cname in (("username", "账号"), ("password", "密码"), ("submit", "按钮")):
-                r = rules.get(role, {})
-                rule_parts.append(f"{cname}: 总{r.get('total', 0)}/见{r.get('visible', 0)}/用{r.get('usable', 0)}")
-            r_lbl = tk.Label(f_in, text="规则匹配 -> " + " | ".join(rule_parts), font=ui_font(8), anchor="w", wraplength=b.px(320), justify="left")
-            r_lbl.pack(anchor="w", pady=(b.px(4), b.px(4)))
-
-            inputs = frame.get("visible_inputs", [])
-            buttons = frame.get("visible_buttons", [])
-            ctrl_lines = []
-            for inp in inputs[:8]:
-                ctrl_lines.append(f"• input[{inp.get('type')}] name={inp.get('name') or '-'} id={inp.get('id') or '-'}")
-            for btn in buttons[:5]:
-                ctrl_lines.append(f"• {btn.get('tag')}[{btn.get('type')}] label={btn.get('label') or '-'} pathMatch={btn.get('form_auth_path_matches')}")
-            c_lbl = tk.Label(f_in, text="\n".join(ctrl_lines) or "无可见控件", font=ui_font(8, mono=True), anchor="w", justify="left")
-            c_lbl.pack(anchor="w")
-
-            b.register(lambda p, f_box=f_box, f_in=f_in, hdr=hdr, r_lbl=r_lbl, c_lbl=c_lbl: (
-                f_box.configure(bg=p.surface_alt, highlightbackground=p.border, highlightcolor=p.border),
-                f_in.configure(bg=p.surface_alt),
-                hdr.configure(bg=p.surface_alt, fg=p.text),
-                r_lbl.configure(bg=p.surface_alt, fg=p.accent_text),
-                c_lbl.configure(bg=p.surface_alt, fg=p.text_secondary),
-            ))
+        for frame in frames:
+            group = tk.Frame(box, bg=p.surface_alt, highlightbackground=p.border, highlightthickness=1,
+                             padx=b.px(8), pady=b.px(6))
+            group.pack(fill="x", pady=(b.px(8), 0))
+            label = {"main": "主页面", "iframe": "内嵌页面", "popup": "弹出的登录窗口"}[frame["frame_kind"]]
+            matched = frame["auth_path_matches"] or any(
+                button["form_auth_path_matches"] for button in frame["visible_buttons"])
+            line(group, f"{label} · {'登录路径匹配 ✓' if matched else '未匹配登录路径'}",
+                 bold=True, surface=p.surface_alt)
+            for name, label in (("username", "账号输入框"), ("password", "密码输入框"), ("submit", "登录按钮")):
+                rule = frame["rule_matches"][name]
+                detail = "定位规则无法使用" if rule["selector_error"] else f"找到 {rule['usable']} 个可用"
+                line(group, f"{label}：{detail}", surface=p.surface_alt)
+            if frame["frame_path"]:
+                line(group, f"页面路径 {frame['frame_path']}", muted=True, surface=p.surface_alt)
+            if frame["controls_truncated"] or any(rule["scan_truncated"] for rule in frame["rule_matches"].values()):
+                line(group, "报告仅保留部分表单控件。", muted=True, surface=p.surface_alt)
 
     # ------------------------------------------------------------------
     # Helpers & Live State Updates
@@ -1131,103 +1048,87 @@ class PortalRelinkUI:
         self._refresh_hero_tone(status)
         self._refresh_step_cards()
         self._refresh_timeline()
-        self.refresh_wired_controls()
+        self.refresh_connection()
+
+    def _reconnect_action(self, status, *, from_form=False):
+        app = self.app
+        if app.active_enabled:
+            if status and status.state in (State.USER_ACTION, State.RESTORE_PENDING, State.PROXY_FAULT):
+                return "恢复自动重连", app.resume, "primary"
+            return "暂停自动重连", app.pause, "secondary"
+        if from_form:
+            return "保存并开启自动重连", lambda: app.save_connection(enable=True), "primary"
+        return "开启自动重连", app.resume, "primary"
 
     def _refresh_hero_tone(self, status):
-        wired = self.app.active_mode == "wired"
-        name = "有线校园网" if wired else "Wi-Fi"
-        if status is None:
-            self.hero_pill.set("启动中", "neutral")
-            self.side_status_pill.set("启动中", "neutral")
-            self.hero_meta_lbl.configure(text=name)
-            self.hero_toggle_btn.configure(state="disabled" if self.app._switching else "normal")
-            return
-        state = status.state
-        if state == State.ONLINE:
-            pill_text, tone = "在线守护中", "success"
-        elif state == State.PAUSED:
-            pill_text, tone = "已暂停", "neutral"
-        elif state in (State.USER_ACTION, State.RESTORE_PENDING, State.PROXY_FAULT):
-            pill_text, tone = "需要处理", "danger"
-        else:
-            pill_text, tone = "正在处理", "warning"
+        app = self.app
+        access = "有线" if app.profiles.access == "wired" else "Wi-Fi"
+        auth = AUTH_LABELS[app.profiles.authentication]
+        state = status.state if status else State.PAUSED
+        reason = status.reason if status else ""
+        attention = state in (State.USER_ACTION, State.RESTORE_PENDING, State.PROXY_FAULT)
+        needs_details = state in (State.RESTORE_PENDING, State.PROXY_FAULT) or reason in (
+            "physical_route_not_confirmed", "manual_proxy_change_preserved")
+        alert = (state, reason) if needs_details else None
+        if alert and alert != self._details_attention:
+            self.set_details_open(True)
+        self._details_attention = alert
 
-        short_map = {
-            State.ONLINE: "网络正常",
-            State.PAUSED: "已暂停",
-            State.WAIT_NETWORK: "等待网络",
-            State.WRONG_NETWORK: "非目标网络",
-            State.CHECKING: "检测中",
-            State.AUTH_REQUIRED: "识别拦截",
-            State.PROXY_ADJUSTING: "调整代理",
-            State.AUTHENTICATING: "重新认证",
-            State.VERIFYING: "验证恢复",
-            State.BACKOFF: "等待重试",
-            State.USER_ACTION: "需人工处理",
-            State.RESTORE_PENDING: "待恢复代理",
-            State.PROXY_FAULT: "代理故障",
-        }
-        self.hero_pill.set(pill_text, tone)
-        self.side_status_pill.set(short_map.get(state, pill_text), tone)
-
-        self.hero_meta_lbl.configure(text=f"{name} · 连续探测失败 {status.failures} 次")
-        wants_pause = self.app.active_enabled and state not in (
-            State.PAUSED, State.USER_ACTION, State.RESTORE_PENDING, State.PROXY_FAULT)
-        button_state = "disabled" if self.app._switching else "normal"
-        if wants_pause:
-            self.hero_toggle_btn.configure(text="暂停守护", variant="secondary", command=self.app.pause, state=button_state)
+        if app.invalid_config:
+            title, badge, short, tone = "保存的配置无法读取", "需要处理", "检查设置", "danger"
+            detail = REASONS["invalid_saved_configuration"]
+        elif state == State.RESTORE_PENDING or (attention and app.active_enabled):
+            title, badge, short, tone = LABELS[state], "需要处理", "需要处理", "danger"
+            detail = REASONS.get(reason, "请查看诊断与日志。")
+            if reason == "captcha":
+                title = "需要处理：网页要求验证码"
+        elif not app.active_enabled:
+            title, badge, short, tone = LABELS[State.PAUSED], "已暂停", "已暂停", "neutral"
+            detail = ("可随时开启自动重连，或手动打开登录页。" if app.config.page_verified else
+                      "完成下方三步设置后，即可开启自动重连。")
+        elif state == State.ONLINE:
+            title, badge, short, tone = "网络正常，自动重连已开启", "守护中", "在线", "success"
+            detail = "连接断开后，程序会自动检查并尝试重新登录。"
         else:
-            self.hero_toggle_btn.configure(text="启用 / 恢复守护", variant="primary", command=self.app.resume, state=button_state)
+            title = "正在检测网络连通性" if state == State.PAUSED else LABELS[state]
+            badge, short, tone = "正在处理", "检测中", "warning"
+            detail = REASONS.get(reason, "自动重连已开启。")
+
+        app.status_var.set(title)
+        app.detail_var.set(detail)
+        self.hero_pill.set(badge, tone)
+        self.side_status_pill.set(f"{short} · {access}", tone)
+        suffix = f" · 已连续检测失败 {status.failures} 次" if status and (
+            status.failures > 0 or state == State.BACKOFF) else ""
+        self.hero_meta_lbl.configure(text=f"当前方案：{access}直连 · {auth}{suffix}" if access == "有线" else
+                                     f"当前方案：{access} · {auth}{suffix}")
+        button, command, variant = self._reconnect_action(status)
+        self.hero_toggle_btn.configure(text=button, command=command, variant=variant,
+                                       state="disabled" if app.connection_busy else "normal")
 
     def _refresh_step_cards(self):
-        if len(self.step_cards) < 3:
-            return
-        cfg = self.app.config
-        ssid = self.app.vars["ssid"].get().strip()
-        guid = self.app.vars["interface_guid"].get().strip()
-        if ssid and guid:
-            s1_text, s1_tone = f"已绑定 {ssid}", "success"
-        else:
-            s1_text, s1_tone = "未绑定 Wi-Fi，点击配置", "warning"
-
-        page_ok = cfg.page_verified
-        probe_ok = self.app.probes_var.get()
-        if page_ok and probe_ok:
-            s2_text, s2_tone = "页面规则与探测均已校准", "success"
-        elif page_ok:
-            s2_text, s2_tone = "页面已验证，待勾选探测确认", "warning"
-        elif probe_ok:
-            s2_text, s2_tone = "探测已确认，待验证登录页面", "warning"
-        else:
-            s2_text, s2_tone = "待完成页面检查与探测确认", "neutral"
-
-        cred_msg = self.app.cred_status_var.get()
-        if "已保存" in cred_msg:
-            s3_text, s3_tone = "凭据已在本会话写入保险库", "success"
-        elif "未" in cred_msg or "失败" in cred_msg or "拒绝" in cred_msg:
-            s3_text, s3_tone = cred_msg, "danger"
-        else:
-            s3_text, s3_tone = "凭据存 Windows 凭据管理器", "neutral"
-
-        titles = [card["wifi_title"] for card in self.step_cards]
-        if self.app.active_mode == "wired":
-            bound = self.app.wired_binding is not None
-            titles = ("有线绑定", "校园网门户", "有线守护")
-            s1_text, s1_tone = ("已绑定有线网卡和网关", "success") if bound else ("点击检查并绑定", "warning")
-            s2_text, s2_tone = ("已确认校园网门户", "success") if bound else ("待检查校园网门户", "neutral")
-            s3_text, s3_tone = ("已启用有线守护", "success") if self.app.wired_enabled else ("点击配置或启用", "neutral")
-        p = self.binder.palette
-        for card, title, (txt, tone) in zip(self.step_cards, titles, ((s1_text, s1_tone), (s2_text, s2_tone), (s3_text, s3_tone))):
-            card["tone"] = tone
-            accent, _, border, _ = tone_colors(p, tone)
-            card_border = border if tone == "success" else p.border
-            card["card"].configure(bg=p.surface, highlightbackground=card_border, highlightcolor=card_border)
-            card["inner"].configure(bg=p.surface)
-            card["hdr"].configure(bg=p.surface)
-            card["title"].configure(text=title, bg=p.surface, fg=p.text)
-            card["dot"].configure(bg=p.surface, fg=accent)
-            card["value"].configure(bg=p.surface, fg=p.text_secondary)
-            card["value"].configure(text=txt)
+        app, p = self.app, self.binder.palette
+        binding, access = app.profiles.binding, app.profiles.access
+        auth = AUTH_LABELS[app.profiles.authentication]
+        network_ready = binding.ready(access)
+        auth_ready = app.config.page_verified and app.config.probes_verified
+        network_name = binding.ssid if access == "wifi" else binding.alias or "有线网口"
+        steps = (
+            (f"已绑定：{network_name}" if network_ready else "待绑定网络", network_ready),
+            (f"{auth}（已就绪）" if auth_ready else f"{auth}（待确认检测）" if app.config.page_verified else
+             f"{auth}（待验证登录页）", auth_ready),
+            (f"已保存账号：{app.saved_username}" if app.saved_username else "待填写账号密码", bool(app.saved_username)),
+        )
+        for item, (value, ready) in zip(self.step_cards, steps):
+            accent, _, border, _ = tone_colors(p, "success" if ready else "neutral")
+            color = border if ready else p.border
+            item["card"].configure(bg=p.surface, highlightbackground=color, highlightcolor=p.accent)
+            for key in ("inner", "hdr"):
+                item[key].configure(bg=p.surface)
+            item["title"].configure(bg=p.surface, fg=p.text)
+            item["dot"].configure(bg=p.surface, fg=accent)
+            item["value"].configure(text=value, bg=p.surface, fg=p.text_secondary)
+            item["link"].configure(text="查看 ›" if ready else "去设置 ›", bg=p.surface, fg=p.accent_text)
 
     def _refresh_timeline(self):
         events = list(reversed(self.app.history[-8:]))
@@ -1256,7 +1157,7 @@ class PortalRelinkUI:
             else:
                 tone = "warning"
             dot_color, _, _, _ = tone_colors(p, tone)
-            time_str = datetime.fromtimestamp(ts).strftime("%H:%M:%S")
+            time_str = datetime.fromtimestamp(ts).strftime("%m-%d %H:%M:%S")
             dot = tk.Label(row, text="●", font=ui_font(8), bg=p.surface, fg=dot_color)
             dot.pack(side="left", padx=(0, b.px(8)))
             tm = tk.Label(row, text=time_str, font=ui_font(8, mono=True), bg=p.surface, fg=p.text_muted)
@@ -1264,65 +1165,42 @@ class PortalRelinkUI:
             title = tk.Label(row, text=LABELS[state], font=ui_font(8, "bold"), bg=p.surface, fg=p.text)
             title.pack(side="left", padx=(0, b.px(8)))
             if reason_text:
-                rs = tk.Label(row, text=reason_text, font=ui_font(8), bg=p.surface, fg=p.text_secondary, anchor="w")
+                rs = tk.Label(row, text=reason_text, font=ui_font(8), bg=p.surface, fg=p.text_secondary, anchor="w", justify="left", wraplength=b.px(265))
                 rs.pack(side="left", fill="x", expand=True)
             row.configure(bg=p.surface)
 
-    def update_telemetry(self, cfg, snapshot, ethernet, sys_proxy, clash_state, pending_recovery: bool):
-        if snapshot is None:
-            return
-        wired = self.app.active_mode == "wired"
-        target_name = "有线校园网" if wired else snapshot.ssid or cfg.ssid or "未连接"
-        self.set_kv("net_ssid", target_name, "success" if snapshot.connected and cfg.target(snapshot) else "neutral")
-        adapter_txt = snapshot.alias or (cfg.interface_guid[:12] + "…" if cfg.interface_guid else "未绑定")
-        self.set_kv("net_adapter", adapter_txt)
-        self.set_kv("net_ipv4", snapshot.ipv4 or "未获取", "success" if snapshot.ipv4 else "warning")
-        self.set_kv("net_gateway", snapshot.gateway or "--")
-        if snapshot.error:
-            self.set_kv("net_route", snapshot.error, "warning")
-        elif snapshot.index and snapshot.route_index == snapshot.index:
-            self.set_kv("net_route", "物理网卡直连 ✓", "success")
-        elif snapshot.route_index:
-            self.set_kv("net_route", f"非直连路由 (if={snapshot.route_index})", "warning")
-        else:
-            self.set_kv("net_route", "未确认", "neutral")
+    def update_telemetry(self, cfg, snapshot, sys_proxy, clash_state, pending_recovery):
+        self._network_snapshot = snapshot
+        wired = self.app.profiles.access == "wired"
+        connected = snapshot.connected and cfg.target(snapshot)
+        access = "有线" if wired else "Wi-Fi"
+        route_ok = bool(snapshot.index and snapshot.route_index == snapshot.index)
+        network = snapshot.alias if wired else snapshot.ssid
+        self.set_kv("net_ssid", ACCESS_LABELS[self.app.profiles.access])
+        self.set_kv("net_adapter", snapshot.alias or cfg.interface_alias or "未绑定")
+        self.set_kv("net_ipv4", snapshot.ipv4 or "未获取", "success" if snapshot.ipv4 else "neutral")
+        self.set_kv("net_gateway", snapshot.gateway or "未获取")
+        self.set_kv("net_route", "已确认直连" if route_ok else "未确认", "success" if route_ok else "warning")
+        self.set_kv("probe_summary", f"{len(cfg.probes)} 条规则（含 HTTPS）", "success" if cfg.probes_verified else "neutral")
 
-        if ethernet and not ethernet.error:
-            ready = sum(1 for a in ethernet.adapters if a.status == "link_ready")
-            if ready:
-                self.set_kv("net_eth", f"{ready} 个有线口已就绪", "accent")
-            elif ethernet.adapters:
-                self.set_kv("net_eth", f"{len(ethernet.adapters)} 个有线口（未连接）", "neutral")
-            else:
-                self.set_kv("net_eth", "无物理有线网卡", "neutral")
-        else:
-            self.set_kv("net_eth", "未检测", "neutral")
+        self.set_kv("sys_proxy", "读不到状态" if sys_proxy is None else "已开启" if sys_proxy.active else "未启用")
+        clash = bool(clash_state and clash_state.available)
+        self.set_kv("clash_ctrl", "已连接" if clash else "未连接", "success" if clash else "neutral")
+        self.set_kv("clash_tun", ("已开启" if clash_state.tun_enabled else "已关闭") if clash else "未知")
+        self.set_kv("journal_state", "尚待还原" if pending_recovery else "无需还原",
+                    "danger" if pending_recovery else "success")
+        self.set_kv("adjust_policy", "允许按需临时调整" if cfg.allow_proxy_adjustment else "保持代理设置")
 
-        if sys_proxy is None:
-            self.set_kv("sys_proxy", "读取受限", "warning")
-        elif sys_proxy.active:
-            srv = sys_proxy.server or sys_proxy.pac or "已启用"
-            self.set_kv("sys_proxy", f"开启 ({srv})", "accent")
+        online = f"{network or access}已连接" if connected else f"{access}未连接到绑定网络"
+        status = self.app.last_guard_status
+        if pending_recovery:
+            proxy = "临时代理待还原"
+        elif status and status.state == State.PROXY_FAULT:
+            proxy = "Clash 代理通道异常"
+        elif clash:
+            proxy = "Clash 已连接 · 登录页直连已确认" if route_ok else "Clash 已连接"
         else:
-            self.set_kv("sys_proxy", "未启用", "neutral")
-
-        if clash_state and clash_state.available:
-            mode = clash_state.mode or "active"
-            self.set_kv("clash_ctrl", f"已连接 ({mode})", "success")
-            self.set_kv("clash_tun", "已开启" if clash_state.tun_enabled else "已关闭", "accent" if clash_state.tun_enabled else "neutral")
-        else:
-            self.set_kv("clash_ctrl", "未检测到运行实例", "neutral")
-            self.set_kv("clash_tun", "--", "neutral")
-
-        self.set_kv(
-            "journal_state",
-            "存在待恢复记录！" if pending_recovery else "无待恢复事务（安全）",
-            "danger" if pending_recovery else "success",
-        )
-        self.set_kv(
-            "adjust_policy",
-            "允许按需临时关闭并恢复" if cfg.allow_proxy_adjustment else "禁止自动调整代理",
-            "default",
-        )
-        self.set_kv("probe_summary", f"共 {len(cfg.probes)} 条（含 HTTPS 校验）", "success" if cfg.probes_verified else "neutral")
-        self._refresh_step_cards()
+            proxy = "Clash 未连接"
+        if wired and connected and snapshot.alias and snapshot.gateway_fingerprint:
+            self.bound_name.configure(text=f"已绑定：{snapshot.alias} · 网关已确认")
+        self.details_summary.configure(text=f"{online} · {proxy}")

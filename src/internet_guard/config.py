@@ -56,11 +56,13 @@ class Config:
         ProbeSpec("http://www.msftconnecttest.com/connecttest.txt", body="Microsoft Connect Test"),
         ProbeSpec("https://www.baidu.com/"),
     ])
+    gateway_fingerprint: str = ""
+    authentication: str = "custom"
 
     def trusted(self, url: str):
         try:
             u, origin = urlsplit(url), urlsplit(self.portal_origin)
-            return (u.scheme in ("http", "https") and not u.username and not u.password
+            return (u.scheme in ("http", "https") and bool(u.hostname) and not u.username and not u.password
                     and u.hostname == origin.hostname
                     and (u.port or (443 if u.scheme == "https" else 80))
                     == (origin.port or (443 if origin.scheme == "https" else 80))
@@ -69,13 +71,19 @@ class Config:
             return False
 
     def target(self, snapshot):
-        return bool(self.interface_guid and snapshot.guid.lower() == self.interface_guid.lower()
-                    and snapshot.ssid == self.ssid and not snapshot.error)
+        if not (self.interface_guid and snapshot.guid.lower() == self.interface_guid.lower()
+                and snapshot.ssid == self.ssid and not snapshot.error):
+            return False
+        if not self.ssid and snapshot.connected and snapshot.ipv4 and snapshot.gateway:
+            return bool(self.gateway_fingerprint and snapshot.gateway_fingerprint == self.gateway_fingerprint)
+        return True
 
     def signature(self, page=False):
         data = (["fresh-network-entry-v1", self.interface_guid, self.ssid, self.portal_origin, self.entry_url,
                  self.username_selector, self.password_selector, self.submit_selector, self.auth_path] if page else
                 [self.interface_guid, self.ssid, [asdict(p) for p in self.probes]])
+        if self.gateway_fingerprint or self.authentication != "custom":
+            data.extend([self.gateway_fingerprint, self.authentication])
         return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
     def validate(self):
@@ -105,6 +113,32 @@ class Config:
             raise ValueError("setup_not_verified")
 
 
+SHARED_SETTINGS = ("interval", "failure_threshold", "auth_timeout", "allow_proxy_adjustment", "clash_config_path")
+
+
+def shared_settings(config):
+    return {key: getattr(config, key) for key in SHARED_SETTINGS}
+
+
+def decode_config(raw):
+    raw = dict(raw)
+    raw["probes"] = [ProbeSpec(**p) for p in raw.get("probes", [])]
+    cfg = Config(**raw)
+    # Changes to a signed setting require a fresh check before auto-login.
+    if cfg.page_verified and cfg.page_signature != cfg.signature(page=True):
+        cfg.page_verified = cfg.enabled = False
+    if cfg.probes_verified and cfg.probe_signature != cfg.signature():
+        cfg.probes_verified = cfg.enabled = False
+    cfg.validate()
+    return cfg
+
+
+def encode_config(cfg):
+    cfg.validate()
+    return dict(asdict(cfg), page_signature=cfg.signature(page=True) if cfg.page_verified else "",
+                probe_signature=cfg.signature() if cfg.probes_verified else "")
+
+
 class ConfigStore:
     def __init__(self, directory: Path):
         self.directory = directory
@@ -114,22 +148,13 @@ class ConfigStore:
         if not self.path.exists():
             return Config()
         raw = json.loads(self.path.read_text(encoding="utf-8"))
-        raw["probes"] = [ProbeSpec(**p) for p in raw.get("probes", [])]
-        cfg = Config(**raw)
-        # Hand-editing the JSON must invalidate stale setup approvals, not silently
-        # enable auto-auth against new URLs/selectors/probe endpoints.
-        if cfg.page_verified and cfg.page_signature != cfg.signature(page=True):
-            cfg.page_verified = cfg.enabled = False
-        if cfg.probes_verified and cfg.probe_signature != cfg.signature():
-            cfg.probes_verified = cfg.enabled = False
-        cfg.validate()
-        return cfg
+        raw.pop("desktop", None)
+        return decode_config(raw)
 
     def save(self, cfg: Config):
-        cfg.validate()
-        cfg.page_signature = cfg.signature(page=True) if cfg.page_verified else ""
-        cfg.probe_signature = cfg.signature() if cfg.probes_verified else ""
-        atomic_write(self.path, json.dumps(asdict(cfg), ensure_ascii=False, indent=2).encode("utf-8"))
+        raw = encode_config(cfg)
+        cfg.page_signature, cfg.probe_signature = raw["page_signature"], raw["probe_signature"]
+        atomic_write(self.path, json.dumps(raw, ensure_ascii=False, indent=2).encode("utf-8"))
 
 
 def default_data_dir():

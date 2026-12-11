@@ -441,7 +441,10 @@ class StyledEntry(tk.Frame):
         binder.register(self._on_theme)
 
     def _toggle_visibility(self):
-        self._hidden = not self._hidden
+        self.set_password_hidden(not self._hidden)
+
+    def set_password_hidden(self, hidden):
+        self._hidden = hidden
         self.entry.configure(show=self._mask if self._hidden else "")
         self._refresh_eye()
 
@@ -481,6 +484,7 @@ class ModernCheckbutton(tk.Frame):
         self.binder = binder
         self.variable = variable
         self._command = command
+        self._enabled = True
         super().__init__(parent, bd=0, highlightthickness=0, cursor="hand2")
 
         self.box = tk.Canvas(self, width=binder.px(20), height=binder.px(20), bd=0, highlightthickness=0, cursor="hand2")
@@ -513,6 +517,8 @@ class ModernCheckbutton(tk.Frame):
                 pass
 
     def _toggle(self, _event=None):
+        if not self._enabled:
+            return
         self.variable.set(not bool(self.variable.get()))
         if self._command:
             self._command()
@@ -541,10 +547,14 @@ class ModernCheckbutton(tk.Frame):
         parent_bg = _parent_hex_bg(self, p.surface)
         super().configure(bg=parent_bg)
         self._text_col.configure(bg=parent_bg)
-        self.label.configure(bg=parent_bg, fg=p.text)
+        self.label.configure(bg=parent_bg, fg=p.text if self._enabled else p.text_muted)
         if self.sub:
             self.sub.configure(bg=parent_bg, fg=p.text_muted)
         self._redraw_box()
+
+    def set_enabled(self, enabled):
+        self._enabled = enabled
+        self._on_theme(self.binder.palette)
 
 
 class NavItem(tk.Canvas):
@@ -640,6 +650,13 @@ class ScrollableFrame(tk.Frame):
 
     def scroll_top(self):
         self.canvas.yview_moveto(0.0)
+
+    def scroll_to(self, section):
+        self.update_idletasks()
+        self._on_content_configure()
+        height = self.content.winfo_height()
+        if height > 1:
+            self.canvas.yview_moveto(section.winfo_y() / height)
 
     def _on_theme(self, p: ThemePalette):
         super().configure(bg=p.bg)

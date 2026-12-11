@@ -19,13 +19,19 @@ class State(StrEnum):
 
 
 LABELS = {
-    State.PAUSED: "已暂停（自动认证关闭）", State.WAIT_NETWORK: "等待网络连接或 IP",
-    State.WRONG_NETWORK: "非目标网络或无法确认网络身份", State.CHECKING: "正在检测网络",
-    State.ONLINE: "网络正常", State.AUTH_REQUIRED: "已识别认证拦截",
-    State.PROXY_ADJUSTING: "正在临时调整代理", State.AUTHENTICATING: "正在重新认证",
-    State.VERIFYING: "正在验证恢复", State.BACKOFF: "暂时失败，等待重试",
-    State.USER_ACTION: "需要人工处理", State.RESTORE_PENDING: "代理恢复待处理",
-    State.PROXY_FAULT: "直连正常，但代理通路异常",
+    State.PAUSED: "已暂停自动重连",
+    State.WAIT_NETWORK: "等待网线或 Wi-Fi 就绪",
+    State.WRONG_NETWORK: "未连接到已绑定的网络",
+    State.CHECKING: "正在检测网络连通性",
+    State.ONLINE: "网络正常",
+    State.AUTH_REQUIRED: "检测到需要网页登录",
+    State.PROXY_ADJUSTING: "正在临时调整代理以便登录",
+    State.AUTHENTICATING: "正在自动登录",
+    State.VERIFYING: "正在确认网络是否恢复",
+    State.BACKOFF: "登录未成功，等待稍后重试",
+    State.USER_ACTION: "需要你手动处理",
+    State.RESTORE_PENDING: "待还原临时代理设置",
+    State.PROXY_FAULT: "网络已通，但 Clash 代理通道异常",
 }
 
 
@@ -41,10 +47,12 @@ class NetworkSnapshot:
     index: int = 0
     route_index: int = 0
     error: str = ""
+    gateway_fingerprint: str = ""
 
     @property
     def identity(self):
-        return self.guid, self.ssid, self.ipv4, self.gateway
+        identity = self.guid, self.ssid, self.ipv4, self.gateway
+        return (*identity, self.gateway_fingerprint) if self.gateway_fingerprint else identity
 
 
 class ProbeKind(StrEnum):
@@ -98,34 +106,34 @@ class FormEvidence:
 
 
 REASONS = {
-    "setup_not_verified": "请先完成页面和探测地址校准。",
-    "credentials_unavailable": "无法读取本地凭据，请在设置中重新保存。",
-    "physical_route_not_confirmed": "认证服务器未确认走目标物理网卡，请检查 VPN / TUN。",
-    "proxy_or_auth_control_failed": "代理控制或认证过程失败，请检查本地状态。",
-    "manual_proxy_change_preserved": "检测到人工代理改动，已保留；确认后再恢复守护。",
-    "proxy_restore_failed": "代理原状态尚未恢复，已保留恢复记录并停止新认证。",
-    "proxy_health_failed": "直连正常，但原代理通路不可用，请检查 Clash。",
-    "clash_unavailable_after_restore": "认证已恢复，但无法读取 Clash 状态。",
-    "network_changed_or_paused": "网络身份改变或守护已暂停，已取消旧认证流程。",
-    "network_identity_mismatch": "当前不是已绑定的目标网络。",
-    "network_inspection_unavailable": "无法读取网络状态，请检查系统权限。",
-    "wlan_identity_unavailable": "无法读取 Wi-Fi 身份，请检查 Windows Wi-Fi / 位置权限。",
-    "wlan_access_denied": "Wi-Fi 查询权限受限；不会静默提权。",
-    "target_adapter_not_unique": "未找到唯一匹配的物理 Wi-Fi 网卡。",
-    "wired_adapter_not_found": "未找到已绑定的有线网卡。",
-    "ethernet_inspection_unavailable": "无法读取物理有线网卡状态。",
-    "consecutive_probe_failure": "探测失败，尚未达到重登阈值。",
-    "retry_delay": "正在按退避间隔等待重试。",
-    "authentication_or_connectivity_failed": "认证或外网验证未成功，将限速重试。",
-    "portal_session_active": "校园网会话仍有效，外网探测暂未恢复。",
-    "login_unconfirmed": "暂未确认登录结果。守护将继续检查会话和外网状态。",
-    "untrusted_redirect": "跳转到不可信认证地址，已停止提交凭据。",
-    "local_guard_error": "本地守护异常，请查看诊断和日志。",
-    "invalid_saved_configuration": "保存的配置无效，已关闭自动认证；请检查 config.json。",
-    "captcha": "出现验证码，需要人工完成。",
-    "credential_error": "账号或密码被拒绝，请修改凭据后恢复。",
-    "account_restricted": "账号可能欠费、受限或过期，需要人工处理。",
-    "page_changed": "登录页面规则不匹配，请重新校准。",
+    "setup_not_verified": "请先绑定网络、检查登录页并确认连通性检测。",
+    "credentials_unavailable": "无法读取账号密码。请到“连接与认证”重新保存。",
+    "physical_route_not_confirmed": "登录页没有走已绑定的网卡，请检查 VPN 或 Clash TUN。",
+    "proxy_or_auth_control_failed": "代理调整或网页登录失败。请查看诊断与日志。",
+    "manual_proxy_change_preserved": "你手动修改的代理设置已保留。确认网络正常后可以恢复自动重连。",
+    "proxy_restore_failed": "临时代理设置尚未还原。请检查 Clash 是否正在运行。",
+    "proxy_health_failed": "外网已可直连。请检查 Clash 代理设置。",
+    "clash_unavailable_after_restore": "网络已恢复，暂时读不到 Clash 状态。请检查 Clash 是否正在运行。",
+    "network_changed_or_paused": "网络已切换或自动重连已暂停，本次登录已结束。",
+    "network_identity_mismatch": "请接入原来的网线或 Wi-Fi，也可以重新绑定当前网络。",
+    "network_inspection_unavailable": "读不到网络状态，请检查 Windows 网络设置。",
+    "wlan_identity_unavailable": "请检查 Windows 是否允许应用读取 Wi-Fi 名称。",
+    "wlan_access_denied": "请在 Windows 设置中检查 Wi-Fi 和位置权限。",
+    "target_adapter_not_unique": "无法确认当前 Wi-Fi 网卡，请检查无线连接。",
+    "wired_adapter_not_found": "找不到已绑定的有线网卡，请检查网线或重新绑定。",
+    "ethernet_inspection_unavailable": "读不到有线网卡状态，请检查 Windows 网络设置。",
+    "consecutive_probe_failure": "网络检测暂未通过，程序会继续检查。",
+    "retry_delay": "稍后会自动再试。",
+    "authentication_or_connectivity_failed": "网页登录或联网检查未成功，稍后会自动再试。",
+    "portal_session_active": "校园网登录仍有效，外网暂时未恢复。",
+    "login_unconfirmed": "暂时无法确认是否登录成功。请打开登录页查看。",
+    "untrusted_redirect": "登录页跳到了其他站点。请检查登录网址。",
+    "local_guard_error": "自动重连遇到问题，请查看诊断与日志。",
+    "invalid_saved_configuration": "保存的配置无法读取。请检查“连接与认证”中的设置。",
+    "captcha": "网页要求验证码，请手动打开登录页完成验证。",
+    "credential_error": "账号或密码被拒绝。请更换账号或密码后重试。",
+    "account_restricted": "账号可能欠费、受限或过期，请手动打开登录页查看。",
+    "page_changed": "找不到符合配置的登录表单，请重新检查登录页。",
 }
 
 

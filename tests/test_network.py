@@ -76,3 +76,17 @@ def test_ethernet_distinguishes_empty_interfaces_from_inspection_errors(monkeypa
 
     monkeypatch.setattr(network, "_interface_rows", unavailable)
     assert inspector.ethernet() == network.EthernetDiagnostics(error="ethernet_inspection_unavailable")
+
+
+def test_hostname_route_distinguishes_direct_connection_from_clash_fake_ip(monkeypatch):
+    routes = {"192.0.2.33": 12, "198.18.1.2": 18}
+    resolved = ["192.0.2.33"]
+    monkeypatch.setattr(network.socket, "getaddrinfo", lambda *args: [
+        (2, 1, 6, "", (address, 0)) for address in resolved])
+    monkeypatch.setattr(network, "_best_ipv4_interface", lambda _ip, address: routes[address])
+    assert network.WindowsNetwork._route_index(None, "portal.fixture", 12) == 12
+    resolved[:] = ["198.18.1.2"]
+    assert network.WindowsNetwork._route_index(None, "portal.fixture", 12) == 18
+    assert network.WindowsNetwork._route_index(None, "portal.fixture", 18) == 0
+    resolved.append("192.0.2.33")
+    assert network.WindowsNetwork._route_index(None, "portal.fixture", 12) == 0

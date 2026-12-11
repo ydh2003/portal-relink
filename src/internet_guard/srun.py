@@ -1,4 +1,4 @@
-"""Read-only session inspection for an explicitly selected wired SRun portal."""
+"""Inspect and authenticate an explicitly selected SRun portal."""
 import asyncio
 import json
 import re
@@ -76,11 +76,21 @@ async def _read_request(request):
     return path.startswith("/static/") or path in STATUS_PATHS
 
 
-def _route_adapter(network, host):
+def _route_adapter(network, host, config=None):
+    if config is not None:
+        return _bound_route(network, config)
     index = network.route_index(host)
     if index:
         return next((adapter for adapter in network.ethernet().adapters
                      if adapter.index == index and adapter.status == "link_ready"), None)
+    return None
+
+
+def _bound_route(network, config):
+    snapshot = network.snapshot(config)
+    if (config.target(snapshot) and snapshot.connected and snapshot.ipv4 and snapshot.gateway
+            and snapshot.index and snapshot.route_index == snapshot.index):
+        return snapshot
     return None
 
 
@@ -138,11 +148,7 @@ class SrunAuthenticator(BrowserAuthenticator):
         self.network = network
 
     async def _bound_route(self):
-        snapshot = await asyncio.to_thread(self.network.snapshot, self.config)
-        if (self.config.target(snapshot) and snapshot.connected and snapshot.ipv4
-                and snapshot.gateway and snapshot.index and snapshot.route_index == snapshot.index):
-            return snapshot
-        return None
+        return await asyncio.to_thread(_bound_route, self.network, self.config)
 
     async def _session_active(self, route):
         """Check the portal session without using the credential-bearing page."""
@@ -254,14 +260,15 @@ class SrunAuthenticator(BrowserAuthenticator):
         return AuthCode.LOGIN_UNCONFIRMED
 
 
-async def _inspect(entry, network, *, include_structure):
+async def _inspect(entry, network, *, include_structure, binding=None):
     try:
         host, _ = _parse_entry(entry)
         config = portal_config(entry)
     except ValueError:
         return SrunEvidence(SessionStatus.INVALID_ENTRY)
     network = network if network is not None else WindowsNetwork()
-    adapter = await asyncio.to_thread(_route_adapter, network, host)
+    route_args = (network, host, binding) if binding is not None else (network, host)
+    adapter = await asyncio.to_thread(_route_adapter, *route_args)
     if adapter is None:
         return SrunEvidence(SessionStatus.ROUTE_NOT_CONFIRMED)
     try:
@@ -270,13 +277,13 @@ async def _inspect(entry, network, *, include_structure):
             evidence = await asyncio.wait_for(_inspect_page(browser, entry, include_structure), 25)
     except Exception:
         return SrunEvidence(SessionStatus.PORTAL_UNAVAILABLE)
-    current = await asyncio.to_thread(_route_adapter, network, host)
+    current = await asyncio.to_thread(_route_adapter, *route_args)
     return evidence if current == adapter else SrunEvidence(SessionStatus.NETWORK_CHANGED)
 
 
-async def inspect_session(entry, network=None):
-    return (await _inspect(entry, network, include_structure=False)).status
+async def inspect_session(entry, network=None, *, binding=None):
+    return (await _inspect(entry, network, include_structure=False, binding=binding)).status
 
 
-async def capture_page(entry, network=None):
-    return await _inspect(entry, network, include_structure=True)
+async def capture_page(entry, network=None, *, binding=None):
+    return await _inspect(entry, network, include_structure=True, binding=binding)

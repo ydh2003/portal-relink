@@ -19,9 +19,12 @@ captures/
 
 # Local configuration, captures, and credentials
 browser-profile/
+wired-browser-profile/
+telecom-browser-profile/
 reports/
 smoke-data/
 /config.json
+srun-binding.json
 /diagnostics*.json
 /page-check.json
 /smoke-result.json

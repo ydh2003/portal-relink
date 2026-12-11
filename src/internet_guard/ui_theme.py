@@ -302,6 +302,11 @@ class IconLibrary:
             d.rounded_rectangle((m, g, m + box, g + box), radius=r, outline=fg, width=w)
             d.rounded_rectangle((g, m, g + box, m + box), radius=r, outline=fg, width=w)
             d.rounded_rectangle((m, m, m + box, m + box), radius=r, outline=fg, width=w)
+        elif name == "network":
+            d.rounded_rectangle((s * .12, s * .20, s * .88, s * .75), radius=int(s * .09), outline=fg, width=w)
+            d.line((s * .37, s * .74, s * .37, s * .87, s * .63, s * .87, s * .63, s * .74), fill=fg, width=w)
+            for x in (.30, .43, .57, .70):
+                d.line((s * x, s * .22, s * x, s * .40), fill=fg, width=w)
         elif name == "portal":
             # Globe / portal ring
             pad = s * 0.14

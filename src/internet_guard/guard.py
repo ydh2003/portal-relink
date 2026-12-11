@@ -33,9 +33,11 @@ class Guard:
 
     def emit(self, state, reason=""):
         value = GuardStatus(state, reason, self.failures, time.time())
-        if not self.status_emitted or (state, reason) != (self.status.state, self.status.reason):
+        changed = not self.status_emitted or (state, reason) != (self.status.state, self.status.reason)
+        if changed:
             self.status_emitted = True
             self.log.info("state=%s reason=%s", state.value, reason)
+        if changed or value.failures != self.status.failures:
             self.callback(value)
         self.status = value
 
@@ -62,7 +64,7 @@ class Guard:
         self.last_network = snapshot
         return snapshot
 
-    async def _guarded(self, awaitable, snapshot):
+    async def _guarded(self, awaitable, snapshot, *, require_route=False):
         async def watch():
             previous = self.clock()
             while True:
@@ -74,6 +76,8 @@ class Guard:
                     raise NetworkChanged()
                 current = await self._network()
                 if current.identity != snapshot.identity or not current.connected or not self.config.target(current):
+                    raise NetworkChanged()
+                if require_route and (not current.index or current.route_index != current.index):
                     raise NetworkChanged()
                 await self.sleep(1)
         operation = asyncio.create_task(awaitable)
@@ -138,7 +142,7 @@ class Guard:
         if not (self.config.page_verified and self.config.probes_verified):
             self.blocked = "setup_not_verified"
             return AuthCode.PAGE_CHANGED, False, adjusted
-        if snapshot.route_index != snapshot.index:
+        if not snapshot.index or snapshot.route_index != snapshot.index:
             if not (snapshot.route_index and original_clash.tun_enabled and self.config.allow_proxy_adjustment):
                 self.blocked = "physical_route_not_confirmed"
                 return AuthCode.CANCELLED, False, adjusted
@@ -146,7 +150,7 @@ class Guard:
             adjusted |= await self.coordinator.disable_tun()
             await self._guarded(self.sleep(2), snapshot)
             current = await self._network()
-            if current.route_index != current.index:
+            if not current.index or current.route_index != current.index:
                 self.blocked = "physical_route_not_confirmed"
                 return AuthCode.CANCELLED, False, adjusted
             entry = ""  # a URL observed before a route adjustment is no longer fresh
@@ -166,7 +170,7 @@ class Guard:
         if not evidence.ready:
             return evidence.code, False, adjusted
         current = await self._network()
-        if current.route_index != current.index:
+        if not current.index or current.route_index != current.index:
             self.blocked = "physical_route_not_confirmed"
             return AuthCode.CANCELLED, False, adjusted
         # Authentication opens a new official flow, not an inspection session's
@@ -177,7 +181,7 @@ class Guard:
         current = await self._network()
         if current.identity != snapshot.identity or not current.connected or not self.config.target(current):
             raise NetworkChanged()
-        if current.route_index != current.index:
+        if not current.index or current.route_index != current.index:
             self.blocked = "physical_route_not_confirmed"
             return AuthCode.CANCELLED, False, adjusted
         try:
@@ -186,7 +190,7 @@ class Guard:
             self.blocked = "credentials_unavailable"
             return AuthCode.CANCELLED, False, adjusted
         self.emit(State.AUTHENTICATING)
-        code = await self._guarded(self.auth.authenticate(credentials, entry), snapshot)
+        code = await self._guarded(self.auth.authenticate(credentials, entry), snapshot, require_route=True)
         del credentials
         if code in (AuthCode.SUBMITTED, AuthCode.SESSION_ACTIVE, AuthCode.LOGIN_UNCONFIRMED):
             self.emit(State.VERIFYING)

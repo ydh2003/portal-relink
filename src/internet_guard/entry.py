@@ -18,11 +18,11 @@ async def inspect_current_login(config, network, probes, auth, phase=None):
                 and current.index == snapshot.index and current.route_index == current.index)
 
     async def flow():
-        phase("直连检查当前是否已经联网")
+        phase("检查当前是否已联网")
         batch = await probes.check(snapshot)
         if batch.online:
             return FormEvidence(False, AuthCode.CANCELLED, detail="already_online")
-        phase("获取本次新鲜认证入口（不提交密码）")
+        phase("等待网络返回登录页网址")
         result = await probes.discover_entry(snapshot, portal_url=batch.portal_url)
         if result.reason == "unexpected_redirect" or (result.portal_url and not config.trusted(result.portal_url)):
             return FormEvidence(False, AuthCode.PAGE_CHANGED, detail="untrusted_entry")
@@ -30,7 +30,7 @@ async def inspect_current_login(config, network, probes, auth, phase=None):
             return FormEvidence(False, AuthCode.UNREACHABLE, detail="fresh_entry_unavailable")
         if not unchanged(await asyncio.to_thread(network.snapshot, config)):
             return FormEvidence(False, AuthCode.CANCELLED, detail="network_changed")
-        phase("从新鲜入口初始化认证页面并寻找登录控件")
+        phase("打开登录页并查找表单")
         evidence = await auth.inspect(result.portal_url)
         return replace(evidence, entry_source="network_redirect")
 

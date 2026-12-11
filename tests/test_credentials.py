@@ -5,7 +5,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from internet_guard import app as desktop
 from internet_guard.app import DesktopApp
+from internet_guard.profiles import NetworkBinding, Profiles
 from internet_guard.config import Config
 from internet_guard.models import Credentials
 from internet_guard.security import CredentialVault, credential_error_code
@@ -96,23 +98,42 @@ def test_error_codes_never_expose_exception_text(exc, code):
     assert "PRIVATE" not in credential_error_code(exc)
 
 
-def test_save_credentials_success_clears_input_without_enabling_auth():
-    errors = []
-    app = SimpleNamespace(username=Variable("fake"), password=Variable("fake-password"),
-                          detail_var=Variable(), vault=CredentialVault(backend=MockCredentialStore()),
-                          error=errors.append, config=Config())
-    DesktopApp.save_credentials(app)
+def connection_app(config, *, username="", password=""):
+    app = DesktopApp.__new__(DesktopApp)
+    app.config = config
+    app.profiles = Profiles().with_binding(NetworkBinding(config.interface_guid, "WLAN", config.ssid))
+    app._binding_running = app.verify_running = app._stopping = app.changing_credentials = False
+    app.username, app.password = Variable(username), Variable(password)
+    app.ui = SimpleNamespace(refresh_connection=lambda: None)
+    app._reset_page_result = lambda: None
+    app._refresh_account = lambda: None
+    return app
+
+
+def test_save_credentials_success_clears_input_without_enabling_auth(monkeypatch):
+    errors, writes = [], []
+    vault = CredentialVault(backend=MockCredentialStore())
+    monkeypatch.setattr(desktop, "profile_vault", lambda cfg: vault)
+    app = connection_app(Config(), username="fake", password="fake-password")
+    app.candidate = lambda: app.config
+    app.error = errors.append
+    app._commit_profiles = lambda profiles, **_kwargs: writes.append(profiles.config)
+    app.save_connection()
     assert not errors and app.password.get() == ""
-    assert "凭据已保存" in app.detail_var.get() and not app.config.enabled
+    assert vault.get() == Credentials("fake", "fake-password")
+    assert len(writes) == 1 and not writes[0].enabled
 
 
-def test_save_credentials_failure_clears_input_and_reports_safe_reason():
+def test_save_credentials_failure_clears_input_and_reports_safe_reason(monkeypatch):
     errors = []
     def fail(*_args):
         raise TypeError("PRIVATE-PASSWORD")
-    app = SimpleNamespace(username=Variable("fake"), password=Variable("PRIVATE-PASSWORD"),
-                          detail_var=Variable(), vault=SimpleNamespace(set=fail), error=errors.append)
-    DesktopApp.save_credentials(app)
+    monkeypatch.setattr(desktop, "profile_vault", lambda cfg: SimpleNamespace(set=fail))
+    app = connection_app(Config(), username="fake", password="PRIVATE-PASSWORD")
+    app.candidate = lambda: app.config
+    app.error = errors.append
+    app._commit_profiles = lambda *_args, **_kwargs: pytest.fail("a failed save cannot change the profile")
+    app.save_connection()
     assert app.password.get() == "" and errors == ["credential_format_error"]
 
 
@@ -125,21 +146,17 @@ def test_dialog_displays_chinese_reason_not_raw_exception(monkeypatch):
     assert "credential_vault_unavailable" not in dialogs[0][1]
 
 
-def test_missing_saved_credentials_cannot_enable_guard():
-    cfg = Config(interface_guid="test-guid", page_verified=True, probes_verified=True)
-    errors, writes = [], []
+def test_missing_saved_credentials_cannot_enable_guard(monkeypatch):
+    cfg = Config(interface_guid="test-guid", ssid="wifi", page_verified=True, probes_verified=True)
+    errors = []
     def missing():
         raise WindowsFailure(1168)
-    app = DesktopApp.__new__(DesktopApp)
-    app.active_mode = "wifi"
-    app._switching = app.verify_running = app._stopping = False
-    app.candidate = lambda: cfg
-    app.vault = SimpleNamespace(get=missing)
-    app.store = SimpleNamespace(save=writes.append)
+    monkeypatch.setattr(desktop, "profile_vault", lambda cfg: SimpleNamespace(get=missing))
+    app = connection_app(cfg)
     app.error = errors.append
-    app.dispatch_config = lambda *_: pytest.fail("guard must not be enabled")
+    app._commit_profiles = lambda *_args, **_kwargs: pytest.fail("guard must not be enabled")
     app.resume()
-    assert errors == ["credential_not_saved"] and not writes
+    assert errors == ["credential_not_saved"]
 
 
 @pytest.mark.skipif(sys.platform != "win32" or os.environ.get("INTERNET_GUARD_TEST_NATIVE_VAULT") != "1",

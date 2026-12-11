@@ -20,7 +20,7 @@ class NativeWired:
     guid = "9a2c4378-db88-4e02-a504-0a8a448b782b"
     ipv4 = "192.0.2.10"
 
-    def route_index(self, _host):
+    def route_index(self, _host, *, bound_index=0):
         return self.active_index
 
     def ethernet(self):

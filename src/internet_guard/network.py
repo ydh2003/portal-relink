@@ -8,6 +8,8 @@ import uuid
 from ctypes import wintypes as w
 from dataclasses import dataclass
 from enum import IntEnum, IntFlag
+from ipaddress import IPv4Address, IPv4Network
+from urllib.parse import urlsplit
 
 from .models import NetworkSnapshot
 
@@ -111,6 +113,26 @@ class EthernetAdapter:
 class EthernetDiagnostics:
     adapters: tuple[EthernetAdapter, ...] = ()
     error: str = ""
+
+
+class BoundWiredNetwork:
+    def __init__(self, host, native):
+        self.host = host
+        self.native = native
+
+    def snapshot(self, config):
+        result = self.native.ethernet()
+        adapter = next((item for item in result.adapters if item.guid.lower() == config.interface_guid.lower()), None)
+        if adapter is None:
+            return NetworkSnapshot(error=result.error or "wired_adapter_not_found")
+        connected = adapter.status in {"link_ready", "waiting_for_ipv4", "waiting_for_gateway"}
+        fingerprint = (self.native.gateway_fingerprint(adapter.index, adapter.gateway)
+                       if adapter.status == "link_ready" else "")
+        return NetworkSnapshot(guid=adapter.guid, alias=adapter.alias, connected=connected, ipv4=adapter.ipv4,
+                               gateway=adapter.gateway, index=adapter.index,
+                               route_index=self.native.route_index(self.host, bound_index=adapter.index)
+                               if connected and self.host else 0,
+                               gateway_fingerprint=fingerprint)
 
 
 class WlanInfo(c.Structure):
@@ -227,13 +249,32 @@ def _gateway_fingerprint(api, index, address):
 
 
 class WindowsNetwork:
-    def route_index(self, address):
+    def route_index(self, address, *, bound_index=0):
         if sys.platform != "win32":
             return 0
         try:
-            return _best_ipv4_interface(c.WinDLL("iphlpapi", use_last_error=True), address)
+            return self._route_index(c.WinDLL("iphlpapi", use_last_error=True), address, bound_index)
         except OSError:
             return 0
+
+    @staticmethod
+    def _route_index(ip, host, bound_index):
+        if not host:
+            return 0
+        try:
+            addresses = {IPv4Address(host)}
+        except ValueError:
+            try:
+                addresses = {IPv4Address(item[4][0]) for item in socket.getaddrinfo(
+                    host, None, socket.AF_INET, socket.SOCK_STREAM)}
+            except OSError:
+                return 0
+        indices = {_best_ipv4_interface(ip, str(address)) for address in addresses}
+        index = indices.pop() if len(indices) == 1 else 0
+        if (not bound_index or index == bound_index) and any(
+                address in IPv4Network("198.18.0.0/15") for address in addresses):
+            return 0  # a Clash fake address can identify a detour, not a direct route
+        return index
 
     def gateway_fingerprint(self, index, address):
         if sys.platform != "win32" or not address:
@@ -289,7 +330,9 @@ class WindowsNetwork:
         for a in _ipv4_adapters(ip):
             guid = a.name.decode("ascii").strip("{}").lower()
             if a.type == InterfaceType.WIFI and (guid == config.interface_guid.lower() if config.interface_guid
-                                                else a.friendly_name == config.interface_alias):
+                        else not config.interface_alias or a.friendly_name == config.interface_alias):
+                if not config.interface_guid and not config.interface_alias and a.status != 1:
+                    continue
                 adapters.append((guid, a.friendly_name, a.status, a.index,
                                  _addresses(a.unicast), _addresses(a.gateway), _addresses(a.dns)))
         if len(adapters) != 1:
@@ -297,8 +340,7 @@ class WindowsNetwork:
         guid, alias, status, index, addresses, gateways, dns = adapters[0]
         ssid, wlan_error = self._ssid(guid)
         address = next((x for x in addresses if not x.startswith("169.254.")), "")
-        from urllib.parse import urlsplit
-        route_index = _best_ipv4_interface(ip, urlsplit(config.portal_origin).hostname)
+        route_index = self._route_index(ip, urlsplit(config.portal_origin).hostname, index)
         return NetworkSnapshot(guid, alias, ssid, status == 1, address,
                                gateways[0] if gateways else "", dns, index, route_index, wlan_error)
 

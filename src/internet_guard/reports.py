@@ -132,12 +132,14 @@ def make_report(evidence=None, *, outcome=None, duration=0):
         "privacy": "No field values, cookies, session URLs, screenshots, page HTML, credentials or control secrets. Unknown labels/identifiers/routes are omitted."}
 
 
-def make_srun_report(evidence):
+def make_srun_report(evidence, *, duration=None):
     return {
         "schema": 1, "app_version": __version__,
         "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "check": "wired_srun_page_without_submission",
         "status": evidence.status.value,
+        "entry_source": "srun_entry",
+        **({"duration_seconds": round(max(0, min(86400, duration)), 2)} if duration is not None else {}),
         "credentials_submitted": False,
         "structure": sanitize_structure(evidence.structure),
     }
@@ -154,8 +156,8 @@ class ReportStore:
         report = make_report(evidence, outcome=outcome, duration=duration)
         return self._save(report, "inspection", _REPORT_NAME)
 
-    def save_srun(self, evidence):
-        return self._save(make_srun_report(evidence), "srun-inspection", _SRUN_REPORT_NAME)
+    def save_srun(self, evidence, *, duration=None):
+        return self._save(make_srun_report(evidence, duration=duration), "srun-inspection", _SRUN_REPORT_NAME)
 
     def _save(self, report, prefix, pattern):
         report["structure_truncated"] = False

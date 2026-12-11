@@ -10,13 +10,20 @@ import json
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def isolate_saved_account(monkeypatch):
+    from internet_guard.security import CredentialVault
+
+    monkeypatch.setattr(CredentialVault, "saved_username", lambda _vault: "")
+
+
 def isolated_ui_case(name, tmp_path):
     # Production creates one Tk application per process. Repeated destroyed Tk
     # interpreters in the development runtime can retain stale resource state;
     # run each desktop lifecycle in a fresh process, matching production.
     if os.environ.get("INTERNET_GUARD_UI_CHILD"):
         return False
-    env = {**os.environ, "INTERNET_GUARD_UI_CHILD": "1"}
+    env = {**os.environ, "INTERNET_GUARD_UI_CHILD": "1", "PYTHONIOENCODING": "utf-8"}
     result = subprocess.run([sys.executable, "-m", "pytest", "-q", "tests/test_ui.py::" + name,
                              "--basetemp", str(tmp_path / "child")], env=env, capture_output=True,
                             text=True, encoding="utf-8", errors="replace", timeout=40)
@@ -49,8 +56,8 @@ def test_settings_default_disabled_and_clean_shutdown(tmp_path, monkeypatch):
     monkeypatch.setattr(WindowsNetwork, 'snapshot', lambda self, cfg: FakeNetwork().snapshot(cfg))
     app = DesktopApp(tmp_path / 'ui-data')
     assert not app.config.enabled
-    assert app.vars["ssid"].get() == ""
-    assert app.vars["portal_origin"].get() == "http://portal.example"
+    assert not app.profiles.binding.ready("wifi")
+    assert app.vars["entry_url"].get() == ""
     assert not app.probes_var.get()
     app.root.update_idletasks()
     app.root.after(200, lambda: app.loop.call_soon_threadsafe(app.guard.stop))
@@ -64,6 +71,8 @@ def test_verification_progress_results_and_timeout(tmp_path, monkeypatch):
         return
     import pystray
     from internet_guard.app import DesktopApp
+    from internet_guard.auth import BrowserAuthenticator
+    from internet_guard.config import Config, ConfigStore
     from internet_guard.models import AuthCode, FormEvidence, ProbeBatch, ProbeKind, ProbeResult
     from internet_guard.network import WindowsNetwork
     from internet_guard.probes import Connectivity
@@ -86,14 +95,15 @@ def test_verification_progress_results_and_timeout(tmp_path, monkeypatch):
     monkeypatch.setattr(pystray, "Icon", Icon)
     monkeypatch.setattr(WindowsNetwork, "snapshot", lambda *_: FakeNetwork().current)
     async def captive(*_args, **_kwargs):
-        return ProbeBatch((ProbeResult(ProbeKind.CAPTIVE, portal_url="http://portal.example/portal/init?sessionId=PRIVATE-UI"),))
+        return ProbeBatch((ProbeResult(ProbeKind.CAPTIVE, portal_url="http://portal.fixture/portal/init?sessionId=PRIVATE-UI"),))
     async def discover(*_args, **_kwargs):
-        return ProbeResult(ProbeKind.CAPTIVE, portal_url="http://portal.example/portal/init?sessionId=PRIVATE-UI")
+        return ProbeResult(ProbeKind.CAPTIVE, portal_url="http://portal.fixture/portal/init?sessionId=PRIVATE-UI")
     monkeypatch.setattr(Connectivity, "check", captive)
     monkeypatch.setattr(Connectivity, "discover_entry", discover)
-    app = DesktopApp(tmp_path / "verification-ui")
-    app.vars["interface_guid"].set("test-guid")
-    app.vars["ssid"].set("fixture-wifi")
+    directory = tmp_path / "verification-ui"
+    ConfigStore(directory).save(Config(interface_guid="test-guid", ssid="fixture-wifi",
+                                       portal_origin="http://portal.fixture", entry_url="http://portal.fixture/portal/"))
+    app = DesktopApp(directory)
     def reports():
         return sorted(app.reports.directory.glob("inspection-*.json"))
     def last_report():
@@ -111,29 +121,29 @@ def test_verification_progress_results_and_timeout(tmp_path, monkeypatch):
         assert "正在启动" not in app.status_var.get()
         gate = threading.Event()
         calls = []
-        async def controlled(_entry):
+        async def controlled(_self, _entry):
             calls.append(_entry)
             while not gate.is_set():
                 await asyncio.sleep(0.01)
             return FormEvidence(False, AuthCode.PAGE_CHANGED, detail="navigation_away")
-        monkeypatch.setattr(app.guard.auth, "inspect", controlled)
+        monkeypatch.setattr(BrowserAuthenticator, "inspect", controlled)
         app.page_var.set("页面未验证：page_changed")
         app.verify_page()
         held = app.verify_future
         app.verify_page()
         assert app.verify_future is held
         assert "正在检查" in app.page_var.get() and "page_changed" not in app.page_var.get()
-        assert str(app.verify_button.cget("state")) == "disabled"
+        assert str(app.ui.verify_button.cget("state")) == "disabled"
         pump(lambda: len(calls) == 1)
-        assert calls[0] == "http://portal.example/portal/init?sessionId=PRIVATE-UI"
+        assert calls[0] == "http://portal.fixture/portal/init?sessionId=PRIVATE-UI"
         assert calls[0] != app.config.entry_url
         assert not app.config.enabled and not app.config.page_verified
         gate.set()
         pump(lambda: not app.verify_running)
-        assert "网页跳离" in app.page_var.get()
-        assert "密码错误" in app.page_detail_var.get()
+        assert "跳离认证站点" in app.page_var.get()
+        assert "认证站点" in app.page_detail_var.get()
         assert "正在检查" not in app.detail_var.get()
-        assert str(app.verify_button.cget("state")) == "normal"
+        assert str(app.ui.verify_button.cget("state")) == "normal"
         assert "检查报告已保存" in app.report_var.get()
         assert len(reports()) == 1 and last_report()["detail"] == "navigation_away"
         assert not last_report()["credentials_submitted"]
@@ -142,16 +152,16 @@ def test_verification_progress_results_and_timeout(tmp_path, monkeypatch):
 
         opened = []
         monkeypatch.setattr(os, "startfile", opened.append)
-        app.report_button.invoke()
+        app.ui.report_button.invoke()
         assert opened == [str(app.reports.directory)]
 
-        for evidence, expected in ((FormEvidence(True, AuthCode.READY), "登录控件已验证"),
-                                   (FormEvidence(False, AuthCode.PAGE_CHANGED), "未找到"),
+        for evidence, expected in ((FormEvidence(True, AuthCode.READY), "已识别登录页"),
+                                   (FormEvidence(False, AuthCode.PAGE_CHANGED), "未匹配到"),
                                    (FormEvidence(False, AuthCode.CAPTCHA), "验证码"),
                                    (FormEvidence(False, AuthCode.UNREACHABLE), "无法打开")):
-            async def result(_entry, evidence=evidence):
+            async def result(_self, _entry, evidence=evidence):
                 return evidence
-            monkeypatch.setattr(app.guard.auth, "inspect", result)
+            monkeypatch.setattr(BrowserAuthenticator, "inspect", result)
             app.verify_page()
             assert not app.config.page_verified
             pump(lambda: not app.verify_running)
@@ -161,27 +171,27 @@ def test_verification_progress_results_and_timeout(tmp_path, monkeypatch):
             assert last_report()["outcome"] == evidence.code.value
 
         gate.clear()
-        async def success_later(_entry):
+        async def success_later(_self, _entry):
             while not gate.is_set():
                 await asyncio.sleep(0.01)
             return FormEvidence(True, AuthCode.READY)
-        monkeypatch.setattr(app.guard.auth, "inspect", success_later)
+        monkeypatch.setattr(BrowserAuthenticator, "inspect", success_later)
         app.verify_page()
-        app.vars["entry_url"].set("http://portal.example/portal/changed")
+        app.vars["entry_url"].set("http://portal.fixture/portal/changed")
         gate.set()
         pump(lambda: not app.verify_running)
-        assert "已丢弃" in app.page_var.get() and not app.config.page_verified
+        assert "重新检查" in app.page_var.get() and not app.config.page_verified
         assert last_report()["outcome"] == "settings_changed" and not last_report()["ready"]
         app.vars["entry_url"].set(app.config.entry_url)
 
         app.VERIFY_TIMEOUT = 0.05
-        async def slow(_entry):
+        async def slow(_self, _entry):
             await asyncio.sleep(10)
-        monkeypatch.setattr(app.guard.auth, "inspect", slow)
+        monkeypatch.setattr(BrowserAuthenticator, "inspect", slow)
         app.verify_page()
         pump(lambda: not app.verify_running)
         assert "检查超时" in app.page_var.get()
-        assert str(app.verify_button.cget("state")) == "normal"
+        assert str(app.ui.verify_button.cget("state")) == "normal"
         assert last_report()["outcome"] == "timeout"
         assert last_report()["structure"] == []  # no stale form from a previous check
 
@@ -203,9 +213,9 @@ def test_verification_progress_results_and_timeout(tmp_path, monkeypatch):
         owner.result(timeout=5)
 
         app.VERIFY_TIMEOUT = 60
-        async def broken(_entry):
+        async def broken(_self, _entry):
             raise RuntimeError("not-for-ui")
-        monkeypatch.setattr(app.guard.auth, "inspect", broken)
+        monkeypatch.setattr(BrowserAuthenticator, "inspect", broken)
         app.verify_page()
         pump(lambda: not app.verify_running)
         assert "检查失败" in app.page_var.get() and "not-for-ui" not in app.page_detail_var.get()
@@ -217,7 +227,7 @@ def test_verification_progress_results_and_timeout(tmp_path, monkeypatch):
         monkeypatch.setattr(app.guard.coordinator, "restore", restore_pending)
         app.verify_page()
         pump(lambda: not app.verify_running)
-        assert "恢复待处理" in app.page_var.get()
+        assert "待还原" in app.page_var.get()
         assert last_report()["outcome"] == "restore_pending"
         monkeypatch.setattr(app.guard.coordinator, "restore", original_restore)
 
@@ -225,30 +235,30 @@ def test_verification_progress_results_and_timeout(tmp_path, monkeypatch):
         def save_failed(*_args, **_kwargs):
             raise OSError("PRIVATE-STORAGE-ERROR")
         monkeypatch.setattr(app.reports, "save", save_failed)
-        async def page_ready(_entry):
+        async def page_ready(_self, _entry):
             return FormEvidence(True, AuthCode.READY)
-        monkeypatch.setattr(app.guard.auth, "inspect", page_ready)
+        monkeypatch.setattr(BrowserAuthenticator, "inspect", page_ready)
         report_count = len(reports())
         app.verify_page()
         pump(lambda: not app.verify_running)
-        assert "登录控件已验证" in app.page_var.get()
+        assert "已识别登录页" in app.page_var.get()
         assert "保存失败" in app.report_var.get() and "PRIVATE-STORAGE-ERROR" not in app.report_var.get()
         assert len(reports()) == report_count
-        assert str(app.verify_button.cget("state")) == "normal" and not app.config.enabled
+        assert str(app.ui.verify_button.cget("state")) == "normal" and not app.config.enabled
         monkeypatch.setattr(app.reports, "save", original_save)
 
         async def online(*_args, **_kwargs):
             return ProbeBatch((ProbeResult(ProbeKind.ONLINE),))
-        monkeypatch.setattr(app.guard.probes, "check", online)
+        monkeypatch.setattr(Connectivity, "check", online)
         app.verify_page()
         pump(lambda: not app.verify_running)
-        assert "当前已经联网" in app.page_var.get()
+        assert "当前已在线" in app.page_var.get()
         assert last_report()["detail"] == "already_online"
         assert not app.config.page_verified and not app.config.enabled
-        monkeypatch.setattr(app.guard.probes, "check", captive)
+        monkeypatch.setattr(Connectivity, "check", captive)
         report_count = len(reports())
 
-        app.vars["auth_path"].set("portal.example/portal/")
+        app.vars["auth_path"].set("portal.fixture/portal/")
         app.verify_page()
         assert errors == ["invalid_auth_path"]
         assert not app.verify_running
@@ -294,7 +304,7 @@ def test_navigation_theme_toggle_and_timing_settings(tmp_path, monkeypatch):
     import pystray
     from internet_guard.app import DesktopApp
     from internet_guard.config import Config, ConfigStore
-    from internet_guard.models import AuthCode, FormEvidence
+    from internet_guard.models import AuthCode, FormEvidence, GuardStatus, State
     from internet_guard.network import WindowsNetwork
     from conftest import FakeNetwork
     original = tkinter.Tk.__init__
@@ -324,12 +334,33 @@ def test_navigation_theme_toggle_and_timing_settings(tmp_path, monkeypatch):
     errors = []
     monkeypatch.setattr(app, "error", errors.append)
     try:
-        for page in ("portal", "security", "reports", "overview"):
+        for page in ("connect", "settings", "reports", "overview"):
             app.ui.switch_page(page)
             app.root.update_idletasks()
             assert app.ui.active_page == page
             if page == "reports":
                 assert app.ui.selected_report_path is not None
+
+        assert tuple(app.ui.nav_items) == ("overview", "connect", "settings", "reports")
+        assert not app.ui.details_open
+        assert "失败 0" not in app.ui.hero_meta_lbl.cget("text")
+        app.ui.details_button.invoke()
+        assert app.ui.details_open
+        app.ui.details_button.invoke()
+        for status in (GuardStatus(State.RESTORE_PENDING), GuardStatus(State.PROXY_FAULT),
+                       GuardStatus(State.USER_ACTION, "physical_route_not_confirmed"),
+                       GuardStatus(State.USER_ACTION, "manual_proxy_change_preserved")):
+            app.ui.update_guard_status(GuardStatus(State.PAUSED))
+            app.ui.update_guard_status(status)
+            assert app.ui.details_open
+            app.ui.details_button.invoke()
+            app.ui.update_guard_status(status)
+            assert not app.ui.details_open
+        app.root.deiconify()
+        for index, step in enumerate(app.ui.step_cards):
+            step["link"].event_generate("<Button-1>")
+            assert app.ui.active_page == "connect"
+            assert app.ui.pages["connect"].canvas.yview()[0] > 0 or index == 0
 
         initial_dark = app.binder.palette.is_dark
         app.toggle_theme()
@@ -342,6 +373,10 @@ def test_navigation_theme_toggle_and_timing_settings(tmp_path, monkeypatch):
         app.threshold_var.set("4")
         app.clash_path_var.set(str(tmp_path / "custom-clash.yaml"))
         app.save_settings()
+        deadline = time.monotonic() + 5
+        while app.settings_saving and time.monotonic() < deadline:
+            app.root.update()
+            time.sleep(0.01)
         assert not errors
         assert app.config.interval == 20.0
         assert app.config.failure_threshold == 4
@@ -367,9 +402,11 @@ def test_wired_setup_switches_window_and_tray_to_the_same_guard(tmp_path, monkey
     from internet_guard.models import Credentials, ProbeBatch, ProbeKind, ProbeResult, State
     from internet_guard.network import WindowsNetwork
     from internet_guard.probes import Connectivity
+    from internet_guard.recovery import RestoreResult
     from internet_guard.security import CredentialVault
     from internet_guard.srun import SessionStatus, SrunEvidence
-    from internet_guard.srun_guard import BoundWiredNetwork, SrunBinding
+    from internet_guard.network import BoundWiredNetwork
+    from internet_guard.profiles import ProfileStore
     from conftest import FakeNetwork
     from test_srun_guard import NativeWired
 
@@ -398,7 +435,7 @@ def test_wired_setup_switches_window_and_tray_to_the_same_guard(tmp_path, monkey
     native = NativeWired()
     monkeypatch.setattr(WindowsNetwork, "snapshot", lambda *_: FakeNetwork().current)
     monkeypatch.setattr(WindowsNetwork, "ethernet", lambda _: native.ethernet())
-    monkeypatch.setattr(WindowsNetwork, "route_index", lambda _, host: native.route_index(host))
+    monkeypatch.setattr(WindowsNetwork, "route_index", lambda _, host, **kwargs: native.route_index(host, **kwargs))
     monkeypatch.setattr(WindowsNetwork, "gateway_fingerprint", lambda _, index, ip: native.gateway_fingerprint(index, ip))
 
     async def connected(*_args, **_kwargs):
@@ -437,52 +474,92 @@ def test_wired_setup_switches_window_and_tray_to_the_same_guard(tmp_path, monkey
 
     try:
         pump(lambda: app.last_guard_status and app.last_guard_status.state == State.ONLINE)
-        app.ui.switch_page("wired")
-        assert app.ui.wired_start_btn.cget("state") == "disabled"
-        app.ui.wired_bind_btn.invoke()
-        pump(lambda: app.wired_binding is not None)
-        assert app.config.enabled and app.active_mode == "wifi"
+        app.ui.switch_page("connect")
+        assert app.ui.bind_button.cget("state") == "disabled"
+        tray("暂停自动重连")
+        pump(lambda: app.last_guard_status.state == State.PAUSED)
+
+        app.ui.access_buttons["wired"].invoke()
+        app.ui.auth_buttons["srun"].invoke()
+        app.root.deiconify()
+        app.ui.toggle_advanced()
+        app.root.update_idletasks()
+        assert app.ui.srun_entry_url.winfo_ismapped() and not app.ui.entry_url.winfo_ismapped()
+        app.ui.toggle_advanced()
+        app.ui.bind_button.invoke()
+        pump(lambda: app.profiles.binding.ready("wired"))
+        assert not app.config.enabled and app.profiles.access == "wired"
+        assert not app.config.page_verified
+        app.ui.verify_button.invoke()
+        pump(lambda: not app.verify_running)
         assert list(app.reports.directory.glob("srun-inspection-*.json"))
 
-        app.wired_username.set("wired-fixture")
-        app.wired_password.set("wired-secret")
-        app.ui.wired_start_btn.invoke()
-        pump(lambda: not app._switching and app.last_guard_status and app.last_guard_status.state == State.ONLINE)
-        assert app.active_mode == "wired"
+        app.username.set("wired-fixture")
+        app.password.set("wired-secret")
+        app.ui.connection_toggle.invoke()
+        pump(lambda: app.last_guard_status and app.last_guard_status.state == State.ONLINE)
         assert isinstance(app.guard.network, BoundWiredNetwork)
         assert app.guard.vault.target != CredentialVault.target
-        assert not store.load().enabled and SrunBinding.load(directory).enabled
-        assert app.wired_password.get() == "" and credentials[app.guard.vault.target] == ("wired-fixture", "wired-secret")
-        account_text = app.ui.wired_account_label.cget("text")
-        assert "wired-fixture" in account_text and "密码已保存" in account_text and "wired-secret" not in account_text
-        assert not app.ui.wired_inputs.winfo_manager()
-        assert "wired-secret" not in (directory / "srun-binding.json").read_text(encoding="utf-8")
+        assert not store.load().enabled and ProfileStore(directory).load_profiles().config.enabled
+        assert app.password.get() == "" and credentials[app.guard.vault.target] == ("wired-fixture", "wired-secret")
+        account_text = app.ui.account_label.cget("text")
+        assert "wired-fixture" in account_text and "密码已加密" in account_text and "wired-secret" not in account_text
+        assert not app.ui.account_fields.winfo_manager()
+        assert "wired-secret" not in store.path.read_text(encoding="utf-8")
+
+        app.interval_var.set("31")
+        app.threshold_var.set("6")
+        app.auth_timeout_var.set("72")
+        app.adjust_var.set(False)
+        app.clash_path_var.set(str(tmp_path / "wired-clash.yaml"))
+        restore = app.guard.coordinator.restore
+
+        async def pending():
+            return RestoreResult(False)
+
+        monkeypatch.setattr(app.guard.coordinator, "restore", pending)
+        saved = store.path.read_bytes()
+        app.ui.settings_save.invoke()
+        pump(lambda: not app.settings_saving)
+        assert "还原临时代理设置" in app.settings_status.get()
+        assert store.path.read_bytes() == saved
+        monkeypatch.setattr(app.guard.coordinator, "restore", restore)
+        app.refresh_status()
+        app.ui.settings_save.invoke()
+        pump(lambda: app.guard.config.interval == 31 and app.guard.coordinator.clash.config_path.name == "wired-clash.yaml")
+        assert app.guard.config.auth_timeout == 72 and not app.guard.config.allow_proxy_adjustment
+        assert app.guard.config.failure_threshold == 6 and app.guard.config.enabled
 
         app.root.tk.call(app.root.protocol("WM_DELETE_WINDOW"))
         assert app.root.state() == "withdrawn" and app.guard.config.enabled
-        tray("暂停守护")
+        tray("暂停自动重连")
         pump(lambda: app.last_guard_status.state == State.PAUSED)
-        assert not SrunBinding.load(directory).enabled and SrunBinding.load(directory).selected
-        tray("恢复守护 / 清除人工处理状态")
+        assert not ProfileStore(directory).load_profiles().config.enabled
+        tray("开启 / 恢复自动重连")
         pump(lambda: app.last_guard_status.state == State.ONLINE)
-        assert SrunBinding.load(directory).enabled and app.active_mode == "wired"
+        assert ProfileStore(directory).load_profiles().config.enabled and app.profiles.access == "wired"
 
-        app.ui.wired_account_picker.set("更换账号或密码")
-        app.ui._select_wired_account(None)
+        tray("暂停自动重连")
         pump(lambda: app.last_guard_status.state == State.PAUSED)
-        assert app.wired_username.get() == "wired-fixture" and not app.wired_password.get()
-        assert app.ui.wired_password_entry.cget("show") == "●" and app.ui.wired_inputs.winfo_manager()
-        app.wired_password.set("new-fixture-secret")
-        app.ui.wired_start_btn.invoke()
-        pump(lambda: not app._switching and app.last_guard_status and app.last_guard_status.state == State.ONLINE)
+        app.ui.account_switch.invoke()
+        assert app.username.get() == "wired-fixture" and not app.password.get()
+        assert app.ui.password_entry.entry.cget("show") == "●" and app.ui.account_fields.winfo_manager()
+        app.ui.password_entry._toggle_visibility()
+        assert not app.ui.password_entry.entry.cget("show")
+        app.password.set("new-fixture-secret")
+        app.ui.connection_toggle.invoke()
+        pump(lambda: app.last_guard_status and app.last_guard_status.state == State.ONLINE)
         assert credentials[app.guard.vault.target] == ("wired-fixture", "new-fixture-secret")
-        assert not app.wired_password.get() and not app.ui.wired_inputs.winfo_manager()
+        assert not app.password.get() and not app.ui.account_fields.winfo_manager()
 
-        app.resume_wifi()
-        pump(lambda: not app._switching and app.last_guard_status and app.last_guard_status.state == State.ONLINE)
-        assert app.active_mode == "wifi" and app.guard.network is app.network
-        persisted = SrunBinding.load(directory)
-        assert store.load().enabled and not persisted.enabled and not persisted.selected
+        app.pause()
+        app.select_profile(access="wifi")
+        app.select_profile(authentication="custom")
+        app.resume()
+        pump(lambda: app.last_guard_status and app.last_guard_status.state == State.ONLINE)
+        assert app.profiles.access == "wifi" and app.guard.network is app.network
+        assert app.guard.config.interval == 31 and app.guard.config.failure_threshold == 6
+        assert store.load().enabled and not ProfileStore(directory).load_profiles().configs["srun"].enabled
         assert not errors
     finally:
         app.quit()
@@ -550,7 +627,9 @@ def test_update_button_preserves_guard_settings_and_waits_for_restore(tmp_path, 
             time.sleep(0.01)
         assert app.update_release == release
         assert app.ui.update_btn.cget("text") == "更新并重启"
+        assert app.ui.update_notice is not None
         app.ui.update_btn.invoke()
+        assert app.ui.update_notice is None
     finally:
         app.root.after(5000, lambda: app.loop.call_soon_threadsafe(app.guard.stop))
         app.run()
@@ -558,3 +637,54 @@ def test_update_button_preserves_guard_settings_and_waits_for_restore(tmp_path, 
     assert store.path.read_bytes() == saved and store.load().enabled
     assert actions == ["restore", ("install" if restore == "complete" else "discard", plan)]
     assert warning.called == (restore == "pending")
+
+
+def test_update_reminder_for_hidden_and_visible_windows(tmp_path, monkeypatch):
+    if isolated_ui_case("test_update_reminder_for_hidden_and_visible_windows", tmp_path):
+        return
+    from concurrent.futures import Future
+    from unittest.mock import Mock
+
+    import pystray
+
+    from internet_guard import updates
+    from internet_guard.app import DesktopApp
+
+    monkeypatch.setattr(updates, "installed_program", lambda: None)
+    icon = Mock()
+    monkeypatch.setattr(pystray, "Icon", lambda *args, **kwargs: icon)
+    app = DesktopApp(tmp_path, show_window=True)
+    app._install_directory = tmp_path
+
+    def found(version):
+        future = Future()
+        future.set_result(updates.ReleaseUpdate(version, 123, "a" * 64))
+        app._update_checked(False, future)
+
+    try:
+        app.root.withdraw()
+        found("9.0.0")
+        found("9.0.0")
+        icon.notify.assert_called_once()
+        assert "v9.0.0" in icon.notify.call_args.args[0]
+        assert app.ui.update_notice is None
+
+        app.events.put(("show", None))
+        app.poll()
+        app.root.update_idletasks()
+        first = app.ui.update_notice
+        assert first and first.winfo_ismapped()
+        found("9.0.0")
+        assert app.ui.update_notice is first
+        app.ui.dismiss_update_notice()
+        found("9.0.0")
+        assert app.ui.update_notice is None
+        assert app.ui.update_btn.cget("text") == "更新并重启"
+
+        found("9.1.0")
+        assert app.ui.update_notice is not None
+        assert app.update_var.get() == "发现新版本 v9.1.0"
+        icon.notify.assert_called_once()
+    finally:
+        app.root.after(100, lambda: app.loop.call_soon_threadsafe(app.guard.stop))
+        app.run()

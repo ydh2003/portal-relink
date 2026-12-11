@@ -11,10 +11,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .clash import ClashClient
-from .config import Config, ConfigStore, atomic_write
+from .config import ConfigStore, atomic_write, shared_settings
 from .guard import Guard
-from .models import GuardStatus, LABELS, REASONS, NetworkSnapshot, ProbeKind, ProbeResult
-from .network import WindowsNetwork
+from .models import GuardStatus, LABELS, REASONS, ProbeKind, ProbeResult
+from .network import BoundWiredNetwork, WindowsNetwork
 from .probes import Connectivity
 from .recovery import JournalStore, ProxyCoordinator
 from .security import CredentialVault, credential_error_code, protect_directory, setup_logging
@@ -52,62 +52,30 @@ class SrunBinding:
         atomic_write(directory / BINDING_FILENAME, json.dumps(asdict(self), indent=2).encode("utf-8"))
 
     def credential_vault(self):
-        key = hashlib.sha256(self.entry.encode()).hexdigest()
-        return CredentialVault(target=f"InternetGuard/srun/{key}")
+        return srun_vault(self.entry)
 
-    def config(self, enabled=True):
+    def config(self, enabled=True, settings=None):
         cfg = portal_config(self.entry)
         cfg.interface_guid = self.adapter_guid
         cfg.interface_alias = ""
         cfg.enabled = enabled
         cfg.page_verified = cfg.probes_verified = True
-        cfg.allow_proxy_adjustment = False
-        return BoundSrunConfig(**vars(cfg), gateway_fingerprint=self.gateway_fingerprint)
+        cfg.gateway_fingerprint = self.gateway_fingerprint
+        cfg.authentication = "srun"
+        for key, value in (shared_settings(settings) if settings else {"allow_proxy_adjustment": False}).items():
+            setattr(cfg, key, value)
+        return cfg
 
-    def guard_components(self, native, profile, *, enabled=True):
-        config = self.config(enabled)
+    def guard_components(self, native, profile, *, enabled=True, settings=None):
+        config = self.config(enabled, settings)
         host, _ = _parse_entry(self.entry)
         network = BoundWiredNetwork(host, native)
         return (config, network, SrunConnectivity(config), SrunAuthenticator(config, profile, network))
 
 
-@dataclass(frozen=True)
-class WiredSnapshot(NetworkSnapshot):
-    gateway_fingerprint: str = ""
-
-    @property
-    def identity(self):
-        return (*super().identity, self.gateway_fingerprint)
-
-
-@dataclass
-class BoundSrunConfig(Config):
-    gateway_fingerprint: str = ""
-
-    def target(self, snapshot):
-        return (super().target(snapshot) and (
-            not (snapshot.connected and snapshot.ipv4 and snapshot.gateway)
-            or bool(self.gateway_fingerprint and snapshot.gateway_fingerprint == self.gateway_fingerprint)
-        ))
-
-
-class BoundWiredNetwork:
-    def __init__(self, host, native):
-        self.host = host
-        self.native = native
-
-    def snapshot(self, config):
-        result = self.native.ethernet()
-        adapter = next((item for item in result.adapters if item.guid == config.interface_guid), None)
-        if adapter is None:
-            return WiredSnapshot(error=result.error or "wired_adapter_not_found")
-        connected = adapter.status in {"link_ready", "waiting_for_ipv4", "waiting_for_gateway"}
-        fingerprint = (self.native.gateway_fingerprint(adapter.index, adapter.gateway)
-                       if adapter.status == "link_ready" else "")
-        return WiredSnapshot(guid=adapter.guid, alias=adapter.alias, connected=connected, ipv4=adapter.ipv4,
-                             gateway=adapter.gateway, index=adapter.index,
-                             route_index=self.native.route_index(self.host) if connected else 0,
-                             gateway_fingerprint=fingerprint)
+def srun_vault(entry):
+    key = hashlib.sha256(entry.encode()).hexdigest()
+    return CredentialVault(target=f"InternetGuard/srun/{key}")
 
 
 class SrunConnectivity(Connectivity):
@@ -183,15 +151,18 @@ def watch(directory):
     protect_directory(directory)
     setup_logging(directory / "logs")
     try:
-        clash_path = ConfigStore(directory).load().clash_config_path
+        store = ConfigStore(directory)
+        settings = store.load() if store.path.exists() else None
     except (ValueError, TypeError, OSError):
-        clash_path = ""
+        settings = None
+    clash_path = settings.clash_config_path if settings else ""
     coordinator = ProxyCoordinator(WinInetProxy(), ClashClient(clash_path),
                                    JournalStore(directory / "proxy-recovery.dpapi"))
     print("有线校园网守护已启动。按 Ctrl+C 停止。", flush=True)
     try:
         with TemporaryDirectory(prefix="portal-relink-wired-") as profile:
-            guard = Guard(*binding.guard_components(WindowsNetwork(), Path(profile)), coordinator, vault, _show_status)
+            components = binding.guard_components(WindowsNetwork(), Path(profile), settings=settings)
+            guard = Guard(*components, coordinator, vault, _show_status)
             asyncio.run(guard.run())
     except KeyboardInterrupt:
         print("有线守护已停止。")
