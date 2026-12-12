@@ -324,23 +324,50 @@ class WindowsNetwork:
         except Exception:
             return NetworkSnapshot(error="network_inspection_unavailable")
 
+    def wifi_connections(self):
+        """Local connected adapters only; never scan for nearby wireless networks."""
+        if sys.platform != "win32":
+            return ()
+        try:
+            ip = c.WinDLL("iphlpapi", use_last_error=True)
+            snapshots = []
+            for row in self._wifi_adapters(ip):
+                if row[2] != 1:
+                    continue
+                try:
+                    snapshots.append(self._wifi_snapshot(ip, row, ""))
+                except (UnicodeError, OSError):
+                    snapshots.append(NetworkSnapshot(error="wlan_identity_unavailable"))
+            return tuple(snapshots)
+        except Exception:
+            return (NetworkSnapshot(error="network_inspection_unavailable"),)
+
+    @staticmethod
+    def _wifi_adapters(ip):
+        for a in _ipv4_adapters(ip):
+            if a.type == InterfaceType.WIFI:
+                guid = a.name.decode("ascii").strip("{}").lower()
+                yield (guid, a.friendly_name, a.status, a.index,
+                       _addresses(a.unicast), _addresses(a.gateway), _addresses(a.dns))
+
     def _snapshot(self, config):
         ip = c.WinDLL("iphlpapi", use_last_error=True)
-        adapters = []
-        for a in _ipv4_adapters(ip):
-            guid = a.name.decode("ascii").strip("{}").lower()
-            if a.type == InterfaceType.WIFI and (guid == config.interface_guid.lower() if config.interface_guid
-                        else not config.interface_alias or a.friendly_name == config.interface_alias):
-                if not config.interface_guid and not config.interface_alias and a.status != 1:
-                    continue
-                adapters.append((guid, a.friendly_name, a.status, a.index,
-                                 _addresses(a.unicast), _addresses(a.gateway), _addresses(a.dns)))
+        adapters = list(self._wifi_adapters(ip))
+        if config.interface_guid:
+            adapters = [row for row in adapters if row[0] == config.interface_guid.lower()]
+        elif config.interface_alias:
+            adapters = [row for row in adapters if row[1] == config.interface_alias]
+        else:
+            adapters = [row for row in adapters if row[2] == 1]
         if len(adapters) != 1:
             return NetworkSnapshot(error="target_adapter_not_unique")
-        guid, alias, status, index, addresses, gateways, dns = adapters[0]
+        return self._wifi_snapshot(ip, adapters[0], config.portal_origin)
+
+    def _wifi_snapshot(self, ip, adapter, portal_origin):
+        guid, alias, status, index, addresses, gateways, dns = adapter
         ssid, wlan_error = self._ssid(guid)
-        address = next((x for x in addresses if not x.startswith("169.254.")), "")
-        route_index = self._route_index(ip, urlsplit(config.portal_origin).hostname, index)
+        address = next((x for x in addresses if x != "0.0.0.0" and not x.startswith("169.254.")), "")
+        route_index = self._route_index(ip, urlsplit(portal_origin).hostname, index)
         return NetworkSnapshot(guid, alias, ssid, status == 1, address,
                                gateways[0] if gateways else "", dns, index, route_index, wlan_error)
 

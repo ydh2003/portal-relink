@@ -2,7 +2,7 @@
 
 Portal Relink 是 Windows 网络守护工具，用于在校园网门户会话失效后通过官方页面恢复连接。运行包自带 Python、Chromium 和全部依赖。
 
-支持有线和 Wi-Fi 两种接入方式，可搭配清水河校园网、电信网或自定义门户。本文介绍当前源码的在线预检与本机演练，已发布版本请参阅[更新记录](CHANGELOG.md)。
+支持有线和 Wi-Fi 两种接入方式，可搭配清水河校园网、电信网或自定义门户。本文介绍当前源码的网络识别、多网络方案、在线预检与本机演练，已发布版本请参阅[更新记录](CHANGELOG.md)。
 
 ## 当前状态与安全边界
 
@@ -21,9 +21,21 @@ Portal Relink 是 Windows 网络守护工具，用于在校园网门户会话失
 
 ### 设置连接与认证
 
-1. 打开「连接与认证」，选择有线或 Wi-Fi。点击「检测并绑定有线网口」或「读取并绑定当前 Wi-Fi」。
+1. 在首页确认目标网络，点击「使用推荐网络」，或在「连接与认证」选择具体的网口或已连接的 Wi-Fi。也可以展开「手动选择」指定接入方式。
 2. 选择认证方式。清水河校园网使用内置入口，电信网和自定义门户需要填写官方登录页的稳定网址。点击「检查连接（不提交密码）」。
 3. 检查通过后点击「下一步：账号与开启」，使用已保存账号或填写账号密码，点击「保存并开启自动重连」。也可选择「仅保存设置（暂不开启）」。启用前会确认 Windows 能读回凭据，**这不代表门户已接受密码**。
+
+### 在宿舍、实验室和其他网络之间切换
+
+窗口打开时，程序从 Windows 读取正在连接的网卡和网关，不扫描附近热点，也不根据 Wi-Fi 名称猜认证方式。多个网络同时可用时，优先推荐匹配的已存方案，其次参考系统路由。无法区分时列出选项，不代选。点击使用时会再确认网络身份，避免切换过程中绑定错网络。
+
+- **添加**：先通过 Windows 连上目标网络，暂停守护，在「连接与认证」点「使用此网络」。如果没有看到目标网络，点「重新识别」，检查 IP、网关或 Windows 位置权限。
+- **切换**：回来后点「切换到已存方案」，或在「已保存的网络」中选择方案。可以查看未连接的网络方案。切换不会更改系统网络，也不会自动开启重连。若有未保存内容，先确认是否放弃；选择「否」可返回保存。
+- **区分**：Wi-Fi 按无线网卡和完整 SSID 匹配；同一网卡上同名的热点无法单靠 SSID 区分。有线按物理网卡和网关指纹匹配，同一网口换网关会作为新网络。DHCP 分配的本机 IP 改变不会新建方案。
+- **保存**：每个网络记住上次选择的认证方式，以及各方式的入口、表单规则、探测网址和检查状态。新网络的 Windows 凭据和浏览器目录按网络、认证方式和站点隔离。代理设置及检测和重试参数仍全局共享。
+- **管理**：同一时间只有一个方案可运行。暂停后可改名或移除；移除仅清除方案配置，不删除历史报告、Windows 凭据或浏览器数据。重新添加需要重新配置。
+
+从旧版读取配置时按原网卡、SSID 或网关匹配已有认证方案。首次写入多网络配置前在数据目录保留 `config.before-networks.json`（已有备份不会被覆盖）。旧版不支持新格式；回退时请先退出程序，备份当前配置并恢复旧版配置文件，不要让两个版本交替写入同一目录。
 
 ### 检查结果是什么意思？
 
@@ -79,13 +91,13 @@ Portal Relink 是 Windows 网络守护工具，用于在校园网门户会话失
 .\InternetGuard-cli.exe smoke --data-dir .\smoke-data --output .\smoke-result.json
 ```
 
-`diagnose` 只读查看网卡和代理。生成的文件含本机网络标识和地址，请留在本机。`inspect` 使用专属浏览器检查登录控件，不读取或提交保存的密码，并在本地报告目录保存脱敏结果。`smoke` 仅使用回环模拟认证服务、测试账号和模拟代理，可以离线运行。
+`diagnose` 和 `inspect` 读取桌面端当前选中的网络及认证方式。`diagnose` 只读查看网卡和代理，文件含本机网络标识和地址，请留在本机。`inspect` 只读检查连接或门户，不读取或提交保存的密码，并在本地报告目录保存脱敏结果。`smoke` 仅使用模拟网卡、临时方案、回环模拟认证服务、测试账号和模拟代理，可以离线运行。
 
 `diagnose` 的 `ethernet.adapters` 列出物理以太网网卡的链路状态。常见状态包括 `disconnected`（链路断开）、`waiting_for_ipv4`（等待 IPv4）、`waiting_for_gateway`（等待网关）和 `link_ready`（链路、IPv4 和网关均已就绪）。`link_ready` 之后仍需通过门户或外网探测确认联网状态。
 
 有线深澜门户可在 `diagnose` 后加 `--srun-portal 'http://门户IPv4/srun_portal_pc?ac_id=1&theme=pro'`，将示例地址换成校园实际入口。检查在确认门户路由经就绪的物理以太网后打开只读浏览器。`srun.status` 会显示 `authenticated`（门户已认证）、`login_required`（出现校园网登录页）、`captcha_required`（页面要求验证码）或具体的检查状态。门户已认证与外网是否可达需分别验证。
 
-在清水河有线门户出现登录页时，保持网线接入，可在「连接与认证」点击「检查门户连通性」，或运行随包的 `InternetGuard-cli.exe inspect-srun --srun-portal <官方入口>`。源码环境还提供 [Capture-WiredPortal.cmd](https://github.com/ydh2003/portal-relink/blob/main/scripts/Capture-WiredPortal.cmd)。脱敏报告包含会话状态、静态路径和控件结构，保存在 `%LOCALAPPDATA%\InternetGuard\reports`。
+在清水河有线门户出现登录页时，保持网线接入，可在「连接与认证」点击「检查连接（不提交密码）」，或运行随包的 `InternetGuard-cli.exe inspect-srun --srun-portal <官方入口>`。源码环境还提供 [Capture-WiredPortal.cmd](https://github.com/ydh2003/portal-relink/blob/main/scripts/Capture-WiredPortal.cmd)。脱敏报告包含会话状态、静态路径和控件结构，保存在 `%LOCALAPPDATA%\InternetGuard\reports`。
 
 状态或诊断中的 `wlan_identity_unavailable` 表示 Windows WLAN 身份查询权限受限。检查 Windows Wi-Fi/位置权限或系统策略；程序不会静默提权。控制管道无权限时同样停止自动调整。
 
@@ -101,7 +113,7 @@ Portal Relink 是 Windows 网络守护工具，用于在校园网门户会话失
 
 默认数据目录为 `%LOCALAPPDATA%\InternetGuard`，限制当前用户和 SYSTEM 访问。配置不包含密码；专属浏览器状态、日志和 `reports` 检查报告目录也在这里。日志按日期轮转，保留 7 天，隐藏敏感参数，不生成默认 HAR 或截图。需要协助时仅分享脱敏检查报告，不要分享整个数据目录。
 
-新保存的电信网和自定义门户账号按认证方式和站点分开使用。升级前已有的账号仍用于升级时配置的站点，不自动带到新站点。Windows 凭据管理器中的条目按 Windows 用户共享，不随 `--data-dir` 隔离。
+新建网络方案使用 `InternetGuard/network/` 前缀的 Windows 凭据条目。迁移的旧账号仍使用以前的条目，不自动带到新网络。Windows 凭据管理器属于当前 Windows 用户，复制整套配置也会复制对这些凭据的引用。
 
 先从托盘退出、确认无待恢复记录，再运行 `Uninstall.ps1`。默认保留配置、日志和凭据。`-RemoveData` 删除本机数据，`-RemoveCredentials` 仅删除旧版 `InternetGuard/portal` 条目。其余条目可在 Windows 凭据管理器中按 `InternetGuard/portal/`、`InternetGuard/telecom` 或 `InternetGuard/srun/` 前缀查找并按需删除。不要在恢复尚未完成时强制删目录或结束进程。
 

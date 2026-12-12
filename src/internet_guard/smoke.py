@@ -142,6 +142,13 @@ class MockNetwork:
     def snapshot(self, _cfg):
         return NetworkSnapshot("offline-fixture", "WLAN", "offline-fixture", True, "127.0.0.1", "127.0.0.1", (), 1, 1)
 
+    def wifi_connections(self):
+        return (self.snapshot(None),)
+
+    def ethernet(self):
+        from .network import EthernetDiagnostics
+        return EthernetDiagnostics()
+
 
 class MockVault:
     def get(self):
@@ -186,6 +193,26 @@ class InitialInterference:
         return await self.wrapped.authenticate(credentials, entry)
 
 
+def _profile_smoke(directory):
+    from .discovery import discover_networks
+    from .profiles import Profiles, ProfileStore, profile_vault
+
+    profiles = Profiles()
+    wifi = discover_networks(MockNetwork()).suggestion(profiles)
+    original = profiles.with_binding(wifi.binding).select(authentication="telecom")
+    original = original.with_config(original.config.with_observation(login_form=False))
+    other = original.with_binding(dataclasses.replace(wifi.binding, ssid="other")).select(authentication="telecom")
+    with TemporaryDirectory(dir=directory) as temp:
+        store = ProfileStore(Path(temp))
+        store.save_profiles(other)
+        restored = store.load_profiles().with_binding(wifi.binding)
+    return {"local_network_suggestion": wifi.access == "wifi" and not profiles.saved,
+            "network_profile_isolation": not other.config.setup_ready and
+                profile_vault(original.config).target != profile_vault(other.config).target,
+            "network_profile_roundtrip": len(restored.saved) == 2 and restored.config.prechecked and
+                restored.authentication == "telecom" and not restored.config.enabled}
+
+
 async def smoke(directory: Path):
     import tkinter
     window = tkinter.Tk()
@@ -197,6 +224,7 @@ async def smoke(directory: Path):
         window.destroy()
     directory.mkdir(parents=True, exist_ok=True)
     cases = {"bundled_tk_window": True}
+    cases.update(_profile_smoke(directory))
     native_api = CredentialVault()._api()  # import only: do not read/write real entries
     cases["windows_credential_component"] = callable(native_api.CredWrite) and callable(native_api.CredRead)
     credential_store = MockCredentialStore()

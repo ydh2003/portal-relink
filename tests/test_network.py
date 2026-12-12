@@ -90,3 +90,20 @@ def test_hostname_route_distinguishes_direct_connection_from_clash_fake_ip(monke
     assert network.WindowsNetwork._route_index(None, "portal.fixture", 18) == 0
     resolved.append("192.0.2.33")
     assert network.WindowsNetwork._route_index(None, "portal.fixture", 12) == 0
+
+
+def test_connected_wifi_inventory_skips_down_adapters_and_does_not_resolve_a_host(monkeypatch):
+    inspector = network.WindowsNetwork()
+    monkeypatch.setattr(network.sys, "platform", "win32")
+    monkeypatch.setattr(network.c, "WinDLL", lambda *_args, **_kwargs: None, raising=False)
+    monkeypatch.setattr(network.socket, "getaddrinfo", lambda *_: pytest.fail("must not look up a portal"))
+    monkeypatch.setattr(network, "_addresses", tuple)
+    rows = []
+    for index, state in enumerate([1, 2, 1], 1):
+        row = make_addresses(make_row(index, type=network.InterfaceType.WIFI))
+        row.friendly_name, row.status, row.dns = f"wifi {index}", state, ()
+        rows.append(row)
+    monkeypatch.setattr(network, "_ipv4_adapters", lambda _: rows)
+    monkeypatch.setattr(inspector, "_ssid", lambda guid: ("Campus", ""))
+    assert [(i.index, i.ssid, i.route_index) for i in inspector.wifi_connections()] == [
+        (1, "Campus", 0), (3, "Campus", 0)]

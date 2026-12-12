@@ -60,6 +60,7 @@ class Config:
     authentication: str = "custom"
     precheck_signature: str = ""
     legacy_vault_origin: str = ""
+    network_scope: str = ""  # Empty only for pre-existing, unscoped credential slots.
 
     def trusted(self, url: str):
         try:
@@ -86,6 +87,8 @@ class Config:
                 [self.interface_guid, self.ssid, [asdict(p) for p in self.probes]])
         if self.gateway_fingerprint or self.authentication != "custom":
             data.extend([self.gateway_fingerprint, self.authentication])
+        if self.network_scope:
+            data.append(self.network_scope)
         return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
     def check_signature(self):

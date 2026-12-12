@@ -101,7 +101,9 @@ def test_error_codes_never_expose_exception_text(exc, code):
 def connection_app(config, *, username="", password=""):
     app = DesktopApp.__new__(DesktopApp)
     app.config = config
-    app.profiles = Profiles().with_binding(NetworkBinding(config.interface_guid, "WLAN", config.ssid))
+    app.profiles = Profiles()
+    if config.interface_guid and config.ssid:
+        app.profiles = app.profiles.with_binding(NetworkBinding(config.interface_guid, "WLAN", config.ssid))
     app._binding_running = app.verify_running = app._stopping = app.changing_credentials = False
     app.username, app.password = Variable(username), Variable(password)
     app.ui = SimpleNamespace(update_guard_status=lambda _: None)

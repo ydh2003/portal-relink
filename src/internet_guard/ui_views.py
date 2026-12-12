@@ -145,7 +145,6 @@ class PortalRelinkUI:
         self.selected_report_path = None
         self.report_list_widgets: list[dict] = []
         self._details_attention = None
-        self._network_snapshot = None
         self.update_notice = None
         self._build_shell()
         self.switch_page("overview", refresh=False)
@@ -357,8 +356,10 @@ class PortalRelinkUI:
             self._refresh_hero_tone(self.app.last_guard_status)
             self._refresh_step_cards()
             self.app.request_telemetry_refresh()
+            self.app.refresh_networks()
         elif key == "connect":
             self.refresh_connection()
+            self.app.refresh_networks()
 
     def active_scroller(self) -> ScrollableFrame | None:
         return self.pages.get(self.active_page)
@@ -618,18 +619,37 @@ class PortalRelinkUI:
         app, b = self.app, self.binder
         self._page_header(parent, "连接与认证", "联网时就能完成设置，无需断网或退出账号。")
         self.connection_steps = [self._section_wrap(parent) for _ in range(3)]
-        bind = Card(self.connection_steps[0], b, title="第一步 · 绑定要守护的网络")
+        bind = Card(self.connection_steps[0], b, title="第一步 · 选择要守护的网络")
         bind.pack(fill="x")
-        self.access_buttons = self._choice_row(bind.body, ACCESS_LABELS, lambda access: app.select_profile(access=access))
+        toolbar = self._surface_frame(bind.body)
+        toolbar.pack(fill="x")
+        self.scan_button = ModernButton(toolbar, b, text="重新识别", icon="refresh", variant="ghost", height=29,
+                                        command=app.refresh_networks)
+        self.scan_button.pack(side="right")
+        self.scan_label = self._surface_label(toolbar, "正在读取当前网络…", bold=True, wrap=330)
+        self.scan_label.pack(side="left", fill="x", expand=True)
+        self.detected_box = self._surface_frame(bind.body)
+        self.detected_box.pack(fill="x")
+        self.detected_rows = []
+        self.scan_hint = self._surface_label(bind.body, muted=True, wrap=465)
+        self.scan_hint.pack(fill="x")
         self.bound_name = self._surface_label(bind.body, bold=True, wrap=470)
-        self.bound_name.pack(fill="x", pady=(0, b.px(3)))
-        self.bound_details = self._surface_label(bind.body, muted=True, wrap=480)
+        self.bound_name.pack(fill="x", pady=(b.px(5), 0))
+        self._surface_label(bind.body, variable=app.binding_status, muted=True, wrap=470).pack(fill="x")
+        options = self._surface_frame(bind.body)
+        options.pack(fill="x", pady=(b.px(4), 0))
+        self.manage_button = ModernButton(options, b, variant="secondary", height=30, command=self.toggle_networks)
+        self.manage_button.pack(side="left", padx=(0, b.px(8)))
+        self.manual_bind_button = ModernButton(options, b, variant="ghost", height=30, command=self.toggle_manual_bind)
+        self.manual_bind_button.pack(side="left")
+        self.saved_box = self._surface_frame(bind.body)
+        self.saved_rows = []
+        self.manual_box = self._surface_frame(bind.body)
+        self.access_buttons = self._choice_row(self.manual_box, ACCESS_LABELS, lambda access: app.select_profile(access=access))
+        self.bind_button = ModernButton(self.manual_box, b, variant="secondary", height=32, command=app.bind_network)
+        self.bind_button.pack(anchor="w")
+        self.bound_details = self._surface_label(self.manual_box, muted=True, wrap=480)
         self.bound_details.pack(fill="x")
-        binding_actions = self._surface_frame(bind.body)
-        binding_actions.pack(fill="x", pady=(b.px(8), 0))
-        self.bind_button = ModernButton(binding_actions, b, variant="secondary", height=32, command=app.bind_network)
-        self.bind_button.pack(side="left", padx=(0, b.px(10)))
-        self._surface_label(binding_actions, variable=app.binding_status, muted=True, wrap=250).pack(side="left")
 
         portal = Card(self.connection_steps[1], b, title="第二步 · 选择认证方式")
         portal.pack(fill="x")
@@ -724,6 +744,108 @@ class PortalRelinkUI:
         self.advanced_open = not self.advanced_open
         self.refresh_connection()
 
+    def toggle_networks(self):
+        if self.saved_box.winfo_manager():
+            self.saved_box.pack_forget()
+        else:
+            self.manual_box.pack_forget()
+            self.saved_box.pack(fill="x", pady=(self.binder.px(8), 0))
+        self._render_networks()
+
+    def toggle_manual_bind(self):
+        if self.manual_box.winfo_manager():
+            self.manual_box.pack_forget()
+        else:
+            self.saved_box.pack_forget()
+            self.manual_box.pack(fill="x", pady=(self.binder.px(8), 0))
+        self._render_networks()
+
+    def _network_row(self, index, *, saved=False):
+        # Reuse widgets across periodic scans instead of accumulating theme listeners.
+        b = self.binder
+        rows = self.saved_rows if saved else self.detected_rows
+        if index == len(rows):
+            frame = self._surface_frame(self.saved_box if saved else self.detected_box)
+            labels = self._surface_frame(frame)
+            title = self._surface_label(labels, bold=True, wrap=220 if saved else 320)
+            title.pack(fill="x")
+            subtitle = self._surface_label(labels, muted=True, wrap=220 if saved else 320)
+            subtitle.pack(fill="x")
+            row = dict(frame=frame, title=title, subtitle=subtitle)
+            for key, text in ([("forget", "移除"), ("rename", "改名")] if saved else []) + [("use", "选择")]:
+                button = ModernButton(frame, b, text=text, variant="ghost", height=30, font_size=8)
+                button.pack(side="right", padx=(b.px(3), 0))
+                row[key] = button
+            labels.pack(side="left", fill="x", expand=True)
+            rows.append(row)
+        row = rows[index]
+        row["frame"].pack(fill="x", pady=self.binder.px(4))
+        return row
+
+    def _render_networks(self):
+        app = self.app
+        profiles, result = app.profiles, app.discovery
+        editable = not (app.active_enabled or app.connection_busy)
+        state = "normal" if editable else "disabled"
+        choices = result.choices if result else ()
+        suggested = result.suggestion(profiles) if result else None
+        self.scan_label.configure(text="正在读取当前网络…" if result is None else
+                                  f"发现 {len(choices)} 个可用网络" if choices else "暂未发现可绑定的网络")
+        for i, choice in enumerate(choices):
+            known = profiles.find(choice.binding)
+            selected = known is profiles.current
+            row = self._network_row(i)
+            title = known.title if known else choice.binding.title
+            row["title"].configure(text=("推荐 · " if choice == suggested else "") + title)
+            info = AUTH_LABELS[known.authentication] if known else "新网络 · 选择后设置认证方式"
+            if known and known.name:
+                info = f"{choice.binding.title} · {info}"
+            if choice.binding.detail:
+                info += f" · {choice.binding.detail}"
+            row["subtitle"].configure(text=info)
+            row["use"].configure(text="已选用" if selected else "切换到此方案" if known else "使用此网络",
+                                 variant="primary" if choice == suggested else "secondary",
+                                 state="disabled" if selected else state,
+                                 command=lambda item=choice: app.bind_network(item))
+        for row in self.detected_rows[len(choices):]:
+            row["frame"].pack_forget()
+        hint = " ".join(result.hints) if result else ""
+        if app.active_enabled:
+            hint = "自动重连正在运行，请先暂停再切换或管理网络。"
+        elif result and not choices and not hint:
+            hint = "请连接 Wi-Fi 或插入网线。也可以先选择已保存的方案。"
+        elif len(choices) > 1 and not hint:
+            hint = "多个网络同时连接，请选择一个。程序不会自动切换。"
+        self.scan_hint.configure(text=hint)
+        count = len(profiles.saved)
+        if not count:
+            self.saved_box.pack_forget()
+        expanded = bool(self.saved_box.winfo_manager())
+        self.manage_button.configure(text=f"已保存的网络（{count}）" + ("▴" if expanded else "▾"),
+                                     state="normal" if count else "disabled")
+        self.manual_bind_button.configure(text="收起手动选择 ▴" if self.manual_box.winfo_manager() else "手动选择 ▾")
+        if not expanded:
+            return
+        for i, item in enumerate(profiles.saved):
+            row = self._network_row(i, saved=True)
+            connected = result and result.match(item.binding)
+            row["title"].configure(text=item.title)
+            info = [item.binding.title if item.name else "", item.binding.detail, AUTH_LABELS[item.authentication],
+                    "已连接" if connected else "未检测到"]
+            row["subtitle"].configure(text=" · ".join(filter(None, info)))
+            selected = item is profiles.current
+            row["use"].configure(text="当前" if selected else "切换", variant="secondary",
+                                 state="disabled" if selected else state,
+                                 command=lambda binding=item.binding: app.use_saved_network(binding))
+            row["rename"].configure(state=state, command=lambda binding=item.binding: app.rename_network(binding))
+            row["forget"].configure(state=state, command=lambda binding=item.binding: app.forget_network(binding))
+        for row in self.saved_rows[count:]:
+            row["frame"].pack_forget()
+
+    def refresh_networks(self):
+        self._render_networks()
+        self._refresh_hero_tone(self.app.last_guard_status)
+
     def refresh_connection(self):
         app, b = self.app, self.binder
         access, auth = app.profiles.access, app.profiles.authentication
@@ -736,13 +858,8 @@ class PortalRelinkUI:
                              variant="primary" if selected else "secondary", state=state)
         binding = app.profiles.binding
         ready = binding.ready(access)
-        snapshot = self._network_snapshot
-        adapter = snapshot.alias if snapshot and snapshot.guid == binding.guid else ""
-        name = binding.ssid if access == "wifi" else binding.alias or adapter or "有线网卡"
-        self.bound_name.configure(text=f"已绑定：{name}" if ready else "尚未绑定网络")
-        if ready and access == "wired":
-            gateway = "网关已确认" if snapshot and snapshot.connected and app.config.target(snapshot) else "已记录网关"
-            self.bound_name.configure(text=f"已绑定：{name} · {gateway}")
+        self._render_networks()
+        self.bound_name.configure(text=f"当前方案：{app.profiles.current.title}" if ready else "请选择上方网络，或手动选择接入方式。")
         self.bound_details.configure(text=f"网卡标识 {binding.guid}" if ready else "")
         self.bind_button.configure(text="读取并绑定当前 Wi-Fi" if access == "wifi" else "检测并绑定有线网口", state=state)
         self.auth_hint.configure(text={
@@ -799,7 +916,7 @@ class PortalRelinkUI:
         button, command, variant = self._reconnect_action(app.last_guard_status, from_form=True)
         self.connection_toggle.configure(text=button, command=command, variant=variant,
                                           state="disabled" if busy else "normal")
-        self.connection_save.configure(state=state)
+        self.connection_save.configure(state=state if ready else "disabled")
         if button == "恢复自动重连":
             self.connection_save.pack_forget()
             self.pause_to_edit.pack(side="left")
@@ -1085,9 +1202,18 @@ class PortalRelinkUI:
     def _reconnect_action(self, status, *, from_form=False):
         app = self.app
         if app.active_enabled:
+            if not from_form and status and status.state == State.WRONG_NETWORK and app.discovery and app.discovery.choices:
+                return "暂停并选择网络", self._pause_and_choose, "secondary"
             if status and status.state in (State.USER_ACTION, State.RESTORE_PENDING, State.PROXY_FAULT):
                 return "恢复自动重连", app.resume, "primary"
             return "暂停自动重连", app.pause, "secondary"
+        if not from_form and app.discovery and not app.invalid_config:
+            suggested = app.discovery.suggestion(app.profiles)
+            if suggested:
+                return ("切换到已存方案" if app.profiles.find(suggested.binding) else "使用推荐网络",
+                        lambda: app.bind_network(suggested), "primary")
+            if app.discovery.choices and not app.discovery.match(app.profiles.binding):
+                return "选择网络", lambda: self.open_connection_step(0), "primary"
         if not app.profiles.binding.ready(app.profiles.access):
             return "去绑定网络", lambda: self.open_connection_step(0), "primary"
         if not app.form_ready:
@@ -1098,9 +1224,12 @@ class PortalRelinkUI:
             return "去填写账号", lambda: self.open_connection_step(2), "primary"
         return "开启自动重连", app.resume, "primary"
 
+    def _pause_and_choose(self):
+        if self.app.pause():
+            self.open_connection_step(0)
+
     def _refresh_hero_tone(self, status):
         app = self.app
-        access = "有线" if app.profiles.access == "wired" else "Wi-Fi"
         auth = AUTH_LABELS[app.profiles.authentication]
         state = status.state if status else State.PAUSED
         reason = status.reason if status else ""
@@ -1122,7 +1251,19 @@ class PortalRelinkUI:
                 title = "需要处理：网页要求验证码"
         elif not app.active_enabled:
             title, badge, short, tone = LABELS[State.PAUSED], "已暂停", "已暂停", "neutral"
-            if not app.profiles.binding.ready(app.profiles.access):
+            suggested = app.discovery.suggestion(app.profiles) if app.discovery else None
+            if suggested:
+                known = app.profiles.find(suggested.binding)
+                title = f"发现已保存的网络：{known.title}" if known else f"发现网络：{suggested.binding.title}"
+                detail = (f"可直接载入{AUTH_LABELS[known.authentication]}设置。切换后仍保持暂停。" if known else
+                          "确认后保存为独立方案，再选择认证方式。不会自动登录。")
+                if suggested.access == "wired" and not known and app.profiles.binding.guid == suggested.binding.guid:
+                    detail = "同一网口的网关已变化。确认后将新建方案，不会覆盖原来的账号和设置。"
+                elif len(app.discovery.choices) > 1 and suggested.binding.detail:
+                    detail = f"{suggested.binding.detail} · {detail}"
+            elif app.discovery and app.discovery.choices and not app.discovery.match(app.profiles.binding):
+                title, detail = "发现多个可用网络", "请选择要守护的网络，已有方案不会被覆盖。"
+            elif not app.profiles.binding.ready(app.profiles.access):
                 detail = "先绑定要守护的网线或 Wi-Fi。已联网也可以设置。"
             elif not app.form_ready:
                 detail = "选择认证方式并检查连接，无需断网或退出账号。"
@@ -1145,11 +1286,12 @@ class PortalRelinkUI:
         app.status_var.set(title)
         app.detail_var.set(detail)
         self.hero_pill.set(badge, tone)
-        self.side_status_pill.set(f"{short} · {access}", tone)
+        access = "有线" if app.profiles.access == "wired" else "Wi-Fi"
+        self.side_status_pill.set(f"{short} · {access}" if app.profiles.current.bound else short, tone)
         suffix = f" · 已连续检测失败 {status.failures} 次" if status and (
             status.failures > 0 or state == State.BACKOFF) else ""
-        self.hero_meta_lbl.configure(text=f"当前方案：{access}直连 · {auth}{suffix}" if access == "有线" else
-                                     f"当前方案：{access} · {auth}{suffix}")
+        self.hero_meta_lbl.configure(text=f"当前方案：{app.profiles.current.title} · {auth}{suffix}"
+                                     if app.profiles.current.bound else "尚未选择网络")
         button, command, variant = self._reconnect_action(status)
         self.hero_manual_btn.configure(text="暂停并手动登录" if app.active_enabled else "手动打开登录页")
         self.hero_toggle_btn.configure(text=button, command=command, variant=variant,
@@ -1166,7 +1308,7 @@ class PortalRelinkUI:
             auth_status = "已就绪"
             if app.config.prechecked:
                 auth_status = "待复查外网" if app.config.page_verified else "预检通过"
-        network_name = binding.ssid if access == "wifi" else binding.alias or "有线网口"
+        network_name = app.profiles.current.title
         steps = (
             (f"已绑定：{network_name}" if network_ready else "待绑定网络", network_ready),
             (f"{auth}（{auth_status}）", auth_ready),
@@ -1223,7 +1365,6 @@ class PortalRelinkUI:
             row.configure(bg=p.surface)
 
     def update_telemetry(self, cfg, snapshot, sys_proxy, clash_state, pending_recovery):
-        self._network_snapshot = snapshot
         wired = self.app.profiles.access == "wired"
         connected = snapshot.connected and cfg.target(snapshot)
         access = "有线" if wired else "Wi-Fi"
@@ -1254,6 +1395,4 @@ class PortalRelinkUI:
             proxy = "Clash 已连接 · 登录页直连已确认" if route_ok else "Clash 已连接"
         else:
             proxy = "Clash 未连接"
-        if wired and connected and snapshot.alias and snapshot.gateway_fingerprint:
-            self.bound_name.configure(text=f"已绑定：{snapshot.alias} · 网关已确认")
         self.details_summary.configure(text=f"{online} · {proxy}")

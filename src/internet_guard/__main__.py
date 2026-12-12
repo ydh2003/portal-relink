@@ -9,16 +9,18 @@ from pathlib import Path
 
 from . import __version__
 
-from .config import ConfigStore, atomic_write, default_data_dir
+from .config import atomic_write, default_data_dir
 from .instance import instance_lock
 
 
-def diagnostics(config):
+def diagnostics(profiles):
     from .clash import ClashClient
     from .network import WindowsNetwork
+    from .profiles import profile_network
     from .system_proxy import WinInetProxy
     network = WindowsNetwork()
-    snapshot = network.snapshot(config)
+    config = profiles.config
+    snapshot = profile_network(profiles.access, config, network).snapshot(config)
     clash = ClashClient(config.clash_config_path).read()
     try:
         proxy = WinInetProxy().read()
@@ -26,6 +28,8 @@ def diagnostics(config):
     except Exception:
         proxy_status = {"error": "proxy_read_unavailable"}
     return {"version": __version__, "auto_auth_enabled": config.enabled,
+            "access": profiles.access, "authentication": profiles.authentication,
+            "saved_networks": len(profiles.saved), "prechecked": config.prechecked,
             "page_verified": config.page_verified, "probes_verified": config.probes_verified,
             "network": dataclasses.asdict(snapshot), "ethernet": dataclasses.asdict(network.ethernet()),
             "system_proxy": proxy_status,
@@ -82,23 +86,29 @@ def main(argv=None):
                 path = ReportStore(args.data_dir / "reports").save_srun(evidence)
             print(f"Status: {evidence.status.value}\nReport: {path}")
             return 0
-        config = ConfigStore(args.data_dir).load()
+        if args.command in ("diagnose", "inspect"):
+            from .profiles import ProfileStore
+            profiles = ProfileStore(args.data_dir).load_profiles()
         if args.command == "diagnose":
-            result = diagnostics(config)
+            result = diagnostics(profiles)
             if args.srun_portal is not None:
                 from .srun import inspect_session
                 result["srun"] = {"status": asyncio.run(inspect_session(args.srun_portal))}
         elif args.command == "inspect":
-            from .auth import BrowserAuthenticator
             from .entry import inspect_current_login
             from .network import WindowsNetwork
-            from .probes import Connectivity
+            from .profiles import profile_components
             from .reports import ReportStore
             from .security import protect_directory
+            from .srun import capture_page
             protect_directory(args.data_dir)
+            config = profiles.config
+            network, probes, browser = profile_components(profiles.access, config, WindowsNetwork(), args.data_dir)
             async def inspect():
-                return await asyncio.wait_for(inspect_current_login(config, WindowsNetwork(), Connectivity(config),
-                    BrowserAuthenticator(config, args.data_dir / "browser-profile")), 60)
+                async with asyncio.timeout(60):
+                    if profiles.authentication == "srun":
+                        return await capture_page(config.entry_url, network, binding=config)
+                    return await inspect_current_login(config, network, probes, browser)
             started = time.monotonic()
             evidence, outcome = None, None
             try:
@@ -107,7 +117,12 @@ def main(argv=None):
                 outcome = "timeout"
             except Exception:
                 outcome = "inspection_error"
-            report_path = ReportStore(args.data_dir / "reports").save(evidence, outcome=outcome, duration=time.monotonic() - started)
+            reports = ReportStore(args.data_dir / "reports")
+            duration = time.monotonic() - started
+            if profiles.authentication == "srun" and evidence is not None:
+                report_path = reports.save_srun(evidence, duration=duration)
+            else:
+                report_path = reports.save(evidence, outcome=outcome, duration=duration)
             result = json.loads(report_path.read_text(encoding="utf-8"))
         else:
             from .smoke import smoke

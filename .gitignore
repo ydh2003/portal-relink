@@ -21,6 +21,8 @@ captures/
 browser-profile/
 wired-browser-profile/
 telecom-browser-profile/
+network-profiles/
+/config.before-networks.json
 reports/
 smoke-data/
 /config.json

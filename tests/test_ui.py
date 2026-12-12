@@ -12,9 +12,12 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def isolate_saved_account(monkeypatch):
+    from internet_guard.network import WindowsNetwork, EthernetDiagnostics
     from internet_guard.security import CredentialVault
 
     monkeypatch.setattr(CredentialVault, "saved_username", lambda _vault: "")
+    monkeypatch.setattr(WindowsNetwork, "wifi_connections", lambda _: ())
+    monkeypatch.setattr(WindowsNetwork, "ethernet", lambda _: EthernetDiagnostics())
 
 
 def isolated_ui_case(name, tmp_path):
@@ -398,6 +401,10 @@ def test_online_setup_selfcheck_and_deferred_verification(tmp_path, monkeypatch)
         app.pause()
         app.vars["entry_url"].set("https://another.fixture/")
         assert not app.saved_username and not app.form_ready
+        monkeypatch.setattr("tkinter.messagebox.askyesno", lambda *_, **kwargs: False)
+        app.ui.auth_buttons["srun"].invoke()
+        assert app.profiles.authentication == "telecom" and app.vars["entry_url"].get() == "https://another.fixture/"
+        monkeypatch.setattr("tkinter.messagebox.askyesno", lambda *_, **kwargs: True)
         app.ui.auth_buttons["srun"].invoke()
         app.ui.verify_button.invoke()
         pump(lambda: not app.verify_running)
@@ -416,6 +423,109 @@ def test_online_setup_selfcheck_and_deferred_verification(tmp_path, monkeypatch)
         pump(lambda: app.simulation_future is None)
         assert "演练通过" in app.simulation_status.get() and app.store.path.read_bytes() == saved
         assert not errors
+    finally:
+        app.root.after(100, lambda: app.loop.call_soon_threadsafe(app.guard.stop))
+        app.run()
+
+
+def test_detect_select_return_and_manage_networks(tmp_path, monkeypatch):
+    if isolated_ui_case("test_detect_select_return_and_manage_networks", tmp_path):
+        return
+    from dataclasses import replace
+    from unittest.mock import Mock
+    import pystray
+    from tkinter import messagebox, simpledialog
+    from internet_guard import app as desktop
+    from internet_guard.models import Credentials, ProbeBatch, ProbeKind, ProbeResult
+    from internet_guard.network import WindowsNetwork
+    from internet_guard.probes import Connectivity
+    from internet_guard.security import CredentialVault
+    from conftest import FakeClash, FakeNetwork, FakeSystem
+
+    native = FakeNetwork()
+    first = native.current
+    second = replace(first, ssid="Another Wi-Fi")
+    vault = {}
+    monkeypatch.setattr(WindowsNetwork, "wifi_connections", lambda _: (native.current,))
+    monkeypatch.setattr(WindowsNetwork, "snapshot", lambda *_: native.current)
+    monkeypatch.setattr(pystray, "Icon", Mock())
+    monkeypatch.setattr(desktop, "WinInetProxy", FakeSystem)
+    monkeypatch.setattr(desktop, "ClashClient", lambda _: FakeClash())
+    monkeypatch.setattr(CredentialVault, "set", lambda v, u, p: vault.update({v.target: Credentials(u, p)}))
+    monkeypatch.setattr(CredentialVault, "saved_username", lambda v: vault[v.target].username)
+    monkeypatch.setattr(CredentialVault, "get", lambda v: vault[v.target])
+
+    async def online(*_, **kwargs):
+        return ProbeBatch((ProbeResult(ProbeKind.ONLINE),) * 2)
+
+    monkeypatch.setattr(Connectivity, "check", online)
+    app = desktop.DesktopApp(tmp_path / "multi")
+    app.root.withdraw()
+    errors = []
+    monkeypatch.setattr(app, "error", errors.append)
+
+    def pump(condition):
+        deadline = time.monotonic() + 6
+        while not condition() and time.monotonic() < deadline:
+            app.root.update()
+            time.sleep(0.01)
+        assert condition()
+
+    try:
+        pump(lambda: app.discovery and not app._detecting)
+        assert "使用推荐网络" == app.ui.hero_toggle_btn.cget("text")
+        assert not app.store.path.exists() and not app.active_enabled
+        # A visible recommendation must be rechecked when clicked.
+        native.current = second
+        app.ui.hero_toggle_btn.invoke()
+        pump(lambda: not app._binding_running and not app._detecting)
+        assert errors == ["detected_network_changed"] and not app.store.path.exists()
+        assert second.ssid in app.status_var.get()
+        app.ui.hero_toggle_btn.invoke()
+        pump(lambda: app.profiles.binding.ssid == second.ssid)
+        assert app.ui.active_page == "connect" and not app.active_enabled
+        app.ui.auth_buttons["telecom"].invoke()
+        app.vars["entry_url"].set("https://portal.fixture/login")
+        app.ui.verify_button.invoke()
+        pump(lambda: not app.verify_running)
+        app.username.set("test-account")
+        app.password.set("SECRET-TEST")
+        app.ui.connection_save.invoke()
+        assert app.config.prechecked and app.saved_username == "test-account"
+        before = app.store.path.read_bytes()
+        assert b"SECRET-TEST" not in before and b"test-account" not in before
+        native.current = first
+        app.ui.scan_button.invoke()
+        pump(lambda: not app._detecting and app.discovery.choices[0].binding.ssid == first.ssid)
+        assert app.store.path.read_bytes() == before and app.profiles.binding.ssid == second.ssid
+        app.ui.detected_rows[0]["use"].invoke()
+        pump(lambda: app.profiles.binding.ssid == first.ssid)
+        app.ui.auth_buttons["telecom"].invoke()
+        app.vars["entry_url"].set("https://portal.fixture/login")
+        assert not app.form_ready and not app.saved_username and not app.password.get()
+        app.ui.connection_save.invoke()
+        app.ui.manage_button.invoke()
+        assert len(app.ui.saved_rows) == 2
+        monkeypatch.setattr(simpledialog, "askstring", lambda *_, **kw: "宿舍")
+        app.ui.saved_rows[1]["rename"].invoke()
+        assert app.ui.saved_rows[1]["title"].cget("text") == "宿舍"
+        app.ui.saved_rows[1]["use"].invoke()
+        pump(lambda: app.guard.config is app.config)
+        assert app.profiles.current.title == "宿舍" and app.profiles.authentication == "telecom"
+        assert app.saved_username == "test-account" and app.form_ready and not app.active_enabled
+        assert app.guard.vault.target in vault and not app.guard.config.target(native.current)
+        app.ui.toggle_advanced()
+        app.toggle_theme()
+        app.root.update_idletasks()
+        monkeypatch.setattr(messagebox, "askyesno", lambda *_, **kw: False)
+        app.ui.saved_rows[1]["forget"].invoke()
+        assert len(app.profiles.saved) == 2
+        monkeypatch.setattr(messagebox, "askyesno", lambda *_, **kw: True)
+        app.ui.saved_rows[1]["forget"].invoke()
+        assert len(app.profiles.saved) == 1 and app.saved_username == "test-account"
+        app.ui.saved_rows[0]["forget"].invoke()
+        assert not app.store.load_profiles().saved and not app.saved_username and not app.active_enabled
+        assert len(vault) == 1 and errors == ["detected_network_changed"]
     finally:
         app.root.after(100, lambda: app.loop.call_soon_threadsafe(app.guard.stop))
         app.run()

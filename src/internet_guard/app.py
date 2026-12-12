@@ -13,12 +13,13 @@ from . import __version__
 
 from .clash import ClashClient
 from .config import Config, ProbeSpec, shared_settings
+from .discovery import Discovery, discover_networks
 from .entry import inspect_current_login
 from .guard import Guard
 from .models import AuthCode, LABELS, REASONS, State
 from .network import WindowsNetwork
 from .probes import WINDOWS_REDIRECT
-from .profiles import (NetworkBinding, Profiles, ProfileStore, profile_components,
+from .profiles import (Profiles, ProfileStore, profile_components,
                        profile_network, profile_vault)
 from .recovery import JournalStore, ProxyCoordinator
 from .reports import ReportStore
@@ -67,6 +68,8 @@ class DesktopApp:
         self._profile_lock = threading.Lock()
         self.settings_saving = False
         self._binding_running = False
+        self.discovery = None
+        self._detecting = False
         self.events = queue.Queue()
         self.root = tk.Tk()
         self.root.title("Internet Guard 网络守护 " + __version__)
@@ -202,6 +205,8 @@ class DesktopApp:
             self.root.after(1800, self._auto_update_tick)
         if not show_window and (self.active_enabled or (self.config.setup_ready and self.saved_username)):
             self.root.withdraw()
+        else:
+            self.root.after(150, self.refresh_networks)
 
     def _apply_ttk_scrollbar_theme(self, p):
         try:
@@ -364,14 +369,78 @@ class DesktopApp:
         if self.connection_busy or self.active_enabled or all(
                 getattr(self.profiles, key) == value for key, value in selection.items()):
             return
+        self._switch_to(self.profiles.select(**selection))
+
+    def _confirm_discard(self):
+        from tkinter import messagebox
         try:
-            self._commit_profiles(self.profiles.select(**selection))
+            draft = self.candidate()
+            edited = (draft.signature(page=True) != self.config.signature(page=True)
+                      or draft.signature() != self.config.signature())
+        except (TypeError, ValueError):
+            edited = True
+        if not (edited or self.password.get() or self.username.get()):
+            return True
+        return messagebox.askyesno("尚有未保存的修改", "继续会放弃当前未保存的设置和账号输入。继续吗？\n"
+                                   "选择“否”可返回当前页面保留输入。", default="no", parent=self.root)
+
+    def _switch_to(self, profiles, *, keep_form=False, confirmed=False):
+        if self.active_enabled or self.connection_busy:
+            return False
+        if not keep_form and not confirmed and not self._confirm_discard():
+            return False
+        try:
+            self._commit_profiles(profiles)
         except OSError:
             self.error("configuration_save_failed")
-            return
-        self._load_connection_form()
-        self.ui.refresh_connection()
+            return False
+        if keep_form:
+            self._reset_page_result()
+        else:
+            self._load_connection_form()
+        self.ui.update_guard_status(self.last_guard_status)
         self.request_telemetry_refresh()
+        return True
+
+    def use_saved_network(self, binding):
+        item = self.profiles.find(binding)
+        if item and item is not self.profiles.current:
+            if self._switch_to(self.profiles.with_binding(item.binding, access=item.access)):
+                self.binding_status.set("已切换方案，自动重连保持暂停。")
+
+    def rename_network(self, binding):
+        from tkinter import simpledialog
+        item = self.profiles.find(binding)
+        if not item or self.active_enabled or self.connection_busy:
+            return
+        name = simpledialog.askstring("重命名网络", "最多 32 个字符，留空恢复默认名称。",
+                                      initialvalue=item.name or item.title, parent=self.root)
+        if name is None:
+            return
+        try:
+            self._commit_profiles(self.profiles.rename(binding, name))
+        except ValueError as exc:
+            self.error(str(exc))
+        except OSError:
+            self.error("configuration_save_failed")
+
+    def forget_network(self, binding):
+        from tkinter import messagebox
+        item = self.profiles.find(binding)
+        if not item or self.active_enabled or self.connection_busy:
+            return
+        question = (f"移除“{item.title}”的认证设置和验证状态？\n"
+                    "不会断开网络，也不会删除 Windows 凭据和浏览器数据。重新添加需要再次配置。")
+        if not messagebox.askyesno("移除网络方案", question, default="no", parent=self.root):
+            return
+        remaining = self.profiles.forget(binding)
+        if item is self.profiles.current:
+            self._switch_to(remaining)
+        else:
+            try:
+                self._commit_profiles(remaining)
+            except OSError:
+                self.error("configuration_save_failed")
 
     def change_credentials(self, editing):
         if self.connection_busy or self.active_enabled:
@@ -442,29 +511,38 @@ class DesktopApp:
             self._form_dirty = True
         self.ui.refresh_connection()
 
-    def bind_network(self):
+    def refresh_networks(self):
+        if self._detecting or self._stopping or not hasattr(self, "loop") or self.loop.is_closed():
+            return
+        self._detecting = True
+        future = asyncio.run_coroutine_threadsafe(asyncio.to_thread(discover_networks, self.network), self.loop)
+        future.add_done_callback(lambda f: self.events.put(("detected", f)))
+
+    def bind_network(self, choice=None):
         if self.connection_busy or self.active_enabled:
             return
-        access = self.profiles.access
+        access = choice.access if choice else self.profiles.access
+        keep_form = (not self.profiles.current.bound and access == self.profiles.access
+                     and not (choice and self.profiles.find(choice.binding)))
+        if not keep_form and not self._confirm_discard():
+            return
         self._binding_running = True
-        self.binding_status.set("正在读取当前网络…")
+        self.binding_status.set("正在确认网络…")
         self.ui.refresh_connection()
 
         def inspect():
-            if access == "wifi":
-                snapshot = self.network.snapshot(Config(interface_alias="", portal_origin=""))
-                if snapshot.error or not snapshot.connected or not snapshot.ssid:
-                    raise ValueError(snapshot.error or "wlan_not_connected")
-                return NetworkBinding(snapshot.guid, snapshot.alias, snapshot.ssid)
-            result = self.network.ethernet()
-            ready = [item for item in result.adapters if item.status == "link_ready"]
-            if result.error or len(ready) != 1:
-                raise ValueError(result.error or ("multiple_wired_adapters" if ready else "wired_adapter_not_ready"))
-            adapter = ready[0]
-            fingerprint = self.network.gateway_fingerprint(adapter.index, adapter.gateway)
-            if not fingerprint:
-                raise ValueError("wired_gateway_not_confirmed")
-            return NetworkBinding(adapter.guid, adapter.alias, gateway_fingerprint=fingerprint)
+            # Never persist a stale SSID or gateway after an asynchronous scan.
+            result = discover_networks(self.network)
+            matches = [item for item in result.choices if item.access == access]
+            if choice:
+                matches = [item for item in matches if item.binding.key == choice.binding.key]
+                if not matches:
+                    raise ValueError("detected_network_changed")
+            if len(matches) > 1:
+                raise ValueError("multiple_networks")
+            if not matches:
+                raise ValueError("wlan_not_connected" if access == "wifi" else "wired_adapter_not_ready")
+            return matches[0], keep_form, result
 
         future = asyncio.run_coroutine_threadsafe(asyncio.to_thread(inspect), self.loop)
         future.add_done_callback(lambda f: self.events.put(("network_bound", f)))
@@ -475,17 +553,23 @@ class DesktopApp:
             return
         self.binding_status.set("")
         try:
-            binding = future.result()
-            if binding != self.profiles.binding:
-                self._commit_profiles(self.profiles.with_binding(binding))
-                self._reset_page_result()
-            self.binding_status.set("已保存网络绑定。")
-            self.request_telemetry_refresh()
+            choice, keep_form, self.discovery = future.result()
         except ValueError as exc:
+            self.refresh_networks()
             self.error(str(exc))
         except Exception:
-            self.error("configuration_save_failed")
-        self.ui.refresh_connection()
+            self.error("network_inspection_unavailable")
+        else:
+            known = self.profiles.find(choice.binding)
+            if known and keep_form and not self._confirm_discard():
+                return
+            next_profiles = self.profiles.with_binding(choice.binding, access=choice.access)
+            if self._switch_to(next_profiles, keep_form=keep_form and not known, confirmed=True):
+                self.binding_status.set("已载入该网络的设置。" if known else "已保存新网络，请选择认证方式。")
+                if self.ui.active_page in ("overview", "connect"):
+                    self.ui.open_connection_step(2 if self.form_ready else 1)
+        finally:
+            self.ui.update_guard_status(self.last_guard_status)
 
     def save_settings(self):
         if self.settings_saving or self._stopping:
@@ -539,7 +623,11 @@ class DesktopApp:
             "portal_url_required": "请填写实际的官方登录页网址，不要使用微软的联网检测地址。",
             "invalid_srun_entry": "请填写有效的深澜入口网址，保留 srun_portal_pc 与 ac_id 参数。",
             "wired_adapter_not_ready": "没有找到已就绪的有线网口。请连接网线并等待系统获取 IP 和网关。",
-            "multiple_wired_adapters": "检测到多个已就绪的有线网口。请暂时断开其他网线后重试。",
+            "multiple_networks": "发现多个可用网络，请在上方列表中选择具体的网络。",
+            "detected_network_changed": "网络已变化，未绑定之前的网络。请在刷新后的列表里重新选择。",
+            "invalid_network_name": "网络名称最多 32 个可见字符。",
+            "duplicate_network_name": "这个名称已经用过了，请换一个名字。",
+            "network_inspection_unavailable": "未能读取当前网络，请刷新后重试。",
             "wired_gateway_not_confirmed": "暂时无法确认有线网关。请等待网络就绪后重试。",
             "ethernet_inspection_unavailable": "无法读取有线网卡状态，请检查 Windows 网络设置。",
             "invalid_probes": "请保留 1–5 条有效的连通性检查规则。",
@@ -714,7 +802,7 @@ class DesktopApp:
         self.verify_running = False
         self.verify_future = None
         self.ui.verify_progress.stop()
-        self.ui.refresh_connection()
+        self.ui.update_guard_status(self.last_guard_status)
         if self.ui.active_page == "reports":
             self.ui.refresh_reports_list()
 
@@ -992,11 +1080,14 @@ class DesktopApp:
             visible = False
         if visible and time.monotonic() - self._last_telemetry_at >= 4.0:
             self.request_telemetry_refresh()
+            if self.ui.active_page in ("overview", "connect"):
+                self.refresh_networks()
         self.root.after(4000, self._auto_telemetry_tick)
 
     def refresh_status(self):
         self.loop.call_soon_threadsafe(self.guard.wake.set)
         self.request_telemetry_refresh()
+        self.refresh_networks()
 
     def request_telemetry_refresh(self):
         if not hasattr(self, "loop") or self._stopping or self._telemetry_inflight or self.loop.is_closed():
@@ -1047,6 +1138,15 @@ class DesktopApp:
                         self.icon.icon = self.draw_icon(color)
                     if alert and changed:
                         self.icon.notify(f"{label}。{reason}", "Internet Guard")
+                elif kind == "detected" and not self._stopping:
+                    self._detecting = False
+                    try:
+                        result = value.result()
+                    except Exception:
+                        result = Discovery(hints=("暂时无法识别网络，请刷新重试。",))
+                    if self.discovery != result and not self._binding_running:
+                        self.discovery = result
+                        self.ui.refresh_networks()
                 elif kind == "telemetry":
                     self._telemetry_inflight = False
                     try:
@@ -1060,6 +1160,7 @@ class DesktopApp:
                     self.root.lift()
                     apply_dwm_titlebar(self.root, self.binder.palette)
                     self.request_telemetry_refresh()
+                    self.refresh_networks()
                     self._offer_update()
                 elif kind == "update_check":
                     self.events.put(("show", None))
