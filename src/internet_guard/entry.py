@@ -21,7 +21,7 @@ async def inspect_current_login(config, network, probes, auth, phase=None):
         phase("检查当前是否已联网")
         batch = await probes.check(snapshot)
         if batch.online:
-            return FormEvidence(False, AuthCode.CANCELLED, detail="already_online")
+            return FormEvidence(False, AuthCode.ONLINE_CHECKED, detail="already_online")
         phase("等待网络返回登录页网址")
         result = await probes.discover_entry(snapshot, portal_url=batch.portal_url)
         if result.reason == "unexpected_redirect" or (result.portal_url and not config.trusted(result.portal_url)):

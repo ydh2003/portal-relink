@@ -85,6 +85,7 @@ class ProbeBatch:
 
 class AuthCode(StrEnum):
     READY = "ready"
+    ONLINE_CHECKED = "already_online"
     SESSION_ACTIVE = "session_active"
     LOGIN_UNCONFIRMED = "login_unconfirmed"
     SUBMITTED = "submitted"
@@ -106,7 +107,7 @@ class FormEvidence:
 
 
 REASONS = {
-    "setup_not_verified": "请先绑定网络、检查登录页并确认连通性检测。",
+    "setup_not_verified": "请到“连接与认证”绑定网络并检查连接，无需先断网。",
     "credentials_unavailable": "无法读取账号密码。请到“连接与认证”重新保存。",
     "physical_route_not_confirmed": "登录页没有走已绑定的网卡，请检查 VPN 或 Clash TUN。",
     "proxy_or_auth_control_failed": "代理调整或网页登录失败。请查看诊断与日志。",

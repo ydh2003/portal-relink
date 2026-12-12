@@ -5,6 +5,7 @@ import queue
 import threading
 import time
 import webbrowser
+from concurrent.futures import CancelledError
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -16,6 +17,7 @@ from .entry import inspect_current_login
 from .guard import Guard
 from .models import AuthCode, LABELS, REASONS, State
 from .network import WindowsNetwork
+from .probes import WINDOWS_REDIRECT
 from .profiles import (NetworkBinding, Profiles, ProfileStore, profile_components,
                        profile_network, profile_vault)
 from .recovery import JournalStore, ProxyCoordinator
@@ -32,7 +34,7 @@ from .ui_theme import (
     draw_app_emblem,
     enable_dpi_awareness,
 )
-from .ui_views import PortalRelinkUI, report_conclusion, report_explanation
+from .ui_views import PortalRelinkUI, inspection_code, report_conclusion, report_explanation
 from .ui_widgets import ThemeBinder
 
 
@@ -101,10 +103,11 @@ class DesktopApp:
         self.page_var = tk.StringVar()
         self.page_detail_var = tk.StringVar()
         self.report_var = tk.StringVar()
+        self.simulation_status = tk.StringVar(value="使用本机模拟门户和测试账号，不会断网，也不改动真实代理设置。")
+        self.simulation_future = None
         self.settings_status = tk.StringVar()
         self.binding_status = tk.StringVar()
         self.connection_message = ""
-        self.probes_var = tk.BooleanVar()
         self.adjust_var = tk.BooleanVar(value=self.config.allow_proxy_adjustment)
         self.username = tk.StringVar()
         self.password = tk.StringVar()
@@ -119,8 +122,9 @@ class DesktopApp:
         self._load_connection_form()
         for row in self.probe_rows:
             for variable in row:
-                variable.trace_add("write", self.probe_rules_edited)
-        self.vars["entry_url"].trace_add("write", self.srun_entry_edited)
+                variable.trace_add("write", lambda *_: self.connection_edited("probes"))
+        for key, variable in self.vars.items():
+            variable.trace_add("write", lambda *_, field=key: self.connection_edited(field))
         self.update_var = tk.StringVar()
         self.update_release = None
         self.update_future = None
@@ -168,7 +172,8 @@ class DesktopApp:
         coordinator = ProxyCoordinator(WinInetProxy(), ClashClient(self.config.clash_config_path), self.journal)
         components = profile_components(self.profiles.access, self.config, self.network, directory)
         self.guard = Guard(self.config, *components, coordinator, profile_vault(self.config),
-                           lambda value: self.events.put(("status", (self._worker_revision, value))))
+                           lambda value: self.events.put(("status", (self._worker_revision, value))),
+                           on_setup_verified=lambda cfg: self.events.put(("setup_verified", cfg)))
         if self.invalid_config:
             self.guard.blocked = "invalid_saved_configuration"
         self.thread = threading.Thread(target=self.worker, daemon=False, name="local-network-guard")
@@ -195,7 +200,7 @@ class DesktopApp:
         self.root.after(300, self._auto_telemetry_tick)
         if self._install_directory is not None:
             self.root.after(1800, self._auto_update_tick)
-        if not show_window and (self.active_enabled or (not self.invalid_config and self.store.path.exists())):
+        if not show_window and (self.active_enabled or (self.config.setup_ready and self.saved_username)):
             self.root.withdraw()
 
     def _apply_ttk_scrollbar_theme(self, p):
@@ -315,7 +320,6 @@ class DesktopApp:
             values = (probe.url, str(probe.status), probe.body or "") if probe else ("", "", "")
             for variable, value in zip(row, values):
                 variable.set(value)
-        self.probes_var.set(cfg.probes_verified)
         self.binding_status.set("")
         self.connection_message = ""
         self._reset_page_result()
@@ -323,23 +327,38 @@ class DesktopApp:
         self._loading_form = False
 
     def _reset_page_result(self):
-        self.page_var.set("登录页已验证" if self.config.page_verified else "登录页待检查")
-        self.page_detail_var.set("检查会在后台打开登录页和识别表单。")
+        self._form_dirty = False
+        cfg = self.config
+        if cfg.prechecked and cfg.page_verified:
+            title, detail = "已识别登录页", "联网后将自动复查外网，无需手动确认。"
+        elif cfg.prechecked:
+            title = "已确认校园网会话" if cfg.authentication == "srun" else "在线预检已通过"
+            detail = "首次需要登录时会先核对站点和表单，匹配后才会提交密码。"
+        elif cfg.setup_ready:
+            title, detail = "连接设置已就绪", "已识别登录页。每次自动登录前仍会重新核对网络和表单。"
+        else:
+            title, detail = "待检查连接", "已联网也可以检查，无需断网或退出账号。检查不会填写或提交密码。"
+        self.page_var.set(title)
+        self.page_detail_var.set(detail)
         self.report_var.set("")
 
-    def _refresh_account(self, *, keep_input=False):
+    def _refresh_account(self, *, from_form=False):
         try:
-            cfg = self.config
-            if cfg.authentication == "srun":
-                cfg = portal_config(self.vars["entry_url"].get().strip())
-                cfg.authentication = "srun"
-            self.saved_username = profile_vault(cfg).saved_username()
+            cfg = self.candidate() if from_form else self.config
+            vault = profile_vault(cfg)
+        except Exception:
+            vault = None
+        target = vault.target if vault else None
+        if from_form and target == self._displayed_vault:
+            return
+        self._displayed_vault = target
+        try:
+            self.saved_username = vault.saved_username() if vault else ""
         except Exception:
             self.saved_username = ""
-        if not keep_input:
-            self.username.set("")
-            self.password.set("")
-            self.changing_credentials = False
+        self.username.set("")
+        self.password.set("")
+        self.changing_credentials = False
 
     def select_profile(self, **selection):
         if self.connection_busy or self.active_enabled or all(
@@ -378,7 +397,9 @@ class DesktopApp:
             cfg = dataclasses.replace(saved, **fields, probes=self._candidate_probes())
         cfg.enabled = False
         cfg.page_verified &= cfg.signature(page=True) == saved.signature(page=True)
-        cfg.probes_verified = saved.authentication == "srun" or self.probes_var.get()
+        cfg.probes_verified &= cfg.signature() == saved.signature()
+        if not cfg.prechecked:
+            cfg.precheck_signature = ""
         cfg.validate()
         return cfg
 
@@ -395,21 +416,31 @@ class DesktopApp:
                 probes.append(ProbeSpec(url, status=status, body=body if body or matches_empty_body else None))
         return probes
 
-    def probe_rules_edited(self, *_):
+    @property
+    def form_ready(self):
+        try:
+            return self.config.setup_ready and self.candidate().setup_ready
+        except (ValueError, TypeError):
+            return False
+
+    def connection_edited(self, field):
         if self._loading_form:
             return
-        try:
-            changed = self._candidate_probes() != self.config.probes
-        except ValueError:
-            changed = True
-        if changed:
-            self.probes_var.set(False)
-
-    def srun_entry_edited(self, *_):
-        if not self._loading_form and self.profiles.authentication == "srun":
-            self.page_var.set("登录地址已修改，请重新检查。")
-            self._refresh_account()
-            self.ui.refresh_connection()
+        # Do not redraw every control while the user types a URL or a selector.
+        account = self.saved_username, self.changing_credentials
+        self.connection_message = ""
+        self.report_var.set("")
+        if field in ("entry_url", "portal_origin") or self._displayed_vault is None:
+            self._refresh_account(from_form=True)
+        if self.form_ready:
+            self._reset_page_result()
+        else:
+            self.page_var.set("设置已修改，请检查连接")
+            self.page_detail_var.set("无需断网。检查不会填写或提交密码。")
+            if self._form_dirty and account == (self.saved_username, self.changing_credentials):
+                return
+            self._form_dirty = True
+        self.ui.refresh_connection()
 
     def bind_network(self):
         if self.connection_busy or self.active_enabled:
@@ -447,7 +478,6 @@ class DesktopApp:
             binding = future.result()
             if binding != self.profiles.binding:
                 self._commit_profiles(self.profiles.with_binding(binding))
-                self.probes_var.set(self.config.probes_verified)
                 self._reset_page_result()
             self.binding_status.set("已保存网络绑定。")
             self.request_telemetry_refresh()
@@ -504,8 +534,9 @@ class DesktopApp:
     def error(self, code):
         from tkinter import messagebox
         messages = {
-            "setup_not_verified": "请依次绑定网络、检查登录页并确认连通性检测，然后保存账号密码。",
-            "portal_url_required": "请填写实际使用的登录页网址。",
+            "setup_not_verified": REASONS["setup_not_verified"],
+            "missing_login_controls": "请在高级设置中补全账号框、密码框和登录按钮的定位规则。",
+            "portal_url_required": "请填写实际的官方登录页网址，不要使用微软的联网检测地址。",
             "invalid_srun_entry": "请填写有效的深澜入口网址，保留 srun_portal_pc 与 ac_id 参数。",
             "wired_adapter_not_ready": "没有找到已就绪的有线网口。请连接网线并等待系统获取 IP 和网关。",
             "multiple_wired_adapters": "检测到多个已就绪的有线网口。请暂时断开其他网线后重试。",
@@ -542,21 +573,27 @@ class DesktopApp:
 
     def configuration_error(self, exc):
         codes = {"invalid_auth_path", "invalid_portal_configuration", "invalid_srun_entry", "portal_url_required",
+                 "missing_login_controls",
                  "persisted_entry_contains_transient_credentials", "invalid_timing", "setup_not_verified",
                  "invalid_probes", "invalid_probe_url", "http_probe_requires_expected_body", "https_probe_required"}
         self.error(str(exc) if isinstance(exc, ValueError) and str(exc) in codes else "invalid_configuration")
 
     def verify_page(self):
-        if self.connection_busy or self.active_enabled:
+        if self.connection_busy:
             return
         try:
-            cfg = self.candidate()
+            # A running guard can be inspected without pausing or editing its profile.
+            cfg = self.config if self.active_enabled else self.candidate()
             if not self.profiles.binding.ready(self.profiles.access):
                 raise ValueError("setup_not_verified")
-            if urlsplit(cfg.entry_url).hostname == "portal.example":
+            if urlsplit(cfg.entry_url).hostname in ("portal.example", urlsplit(WINDOWS_REDIRECT).hostname):
                 raise ValueError("portal_url_required")
-            cfg.page_verified = False
-            self._commit_profiles(self.profiles.with_config(cfg))
+            if not all((cfg.username_selector, cfg.password_selector, cfg.submit_selector)):
+                raise ValueError("missing_login_controls")
+            if not cfg.enabled:
+                # Revoke first; merge earlier evidence only after a successful, unchanged check.
+                pending = dataclasses.replace(cfg, page_verified=False, precheck_signature="")
+                self._commit_profiles(self.profiles.with_config(pending))
         except (ValueError, TypeError) as exc:
             self.configuration_error(exc)
             return
@@ -565,9 +602,11 @@ class DesktopApp:
             return
 
         self.verify_running = True
+        self._form_dirty = False
         self.verify_started = time.monotonic()
         self.verify_phase = "等待当前任务结束"
-        self.page_detail_var.set("正在后台检查登录页，密码不会填写或提交。")
+        self.page_detail_var.set("正在检查连接，不会填写或提交密码。")
+        self.connection_message = ""
         self.report_var.set("")
         self.ui.verify_progress.start()
         self.ui.refresh_connection()
@@ -597,53 +636,67 @@ class DesktopApp:
             self.page_var.set(f"正在检查：{self.verify_phase}（{elapsed} 秒）")
             self.verify_timer = self.root.after(500, self.verification_tick)
 
+    def cancel_verification(self):
+        if self.verify_future is not None:
+            self.verify_future.cancel()
+
     def verified_result(self, future, checked):
         if self._stopping:
             return
         outcome, evidence, srun_evidence = None, None, None
-        ready = False
+        login_form = None
         try:
             result = future.result()
             if result is None:
                 outcome = "restore_pending"
             elif checked.authentication == "srun":
                 srun_evidence = result
-                # Existing wired users keep their recognized session workflow. A new
-                # Wi-Fi binding must first expose the recognized login form.
-                ready = result.status == SessionStatus.LOGIN_REQUIRED or (
-                    self.profiles.access == "wired" and result.status == SessionStatus.AUTHENTICATED)
+                if result.status in (SessionStatus.LOGIN_REQUIRED, SessionStatus.AUTHENTICATED):
+                    login_form = result.status == SessionStatus.LOGIN_REQUIRED
             else:
                 evidence = result
-                ready = evidence.ready
+                if evidence.code == AuthCode.ONLINE_CHECKED:
+                    login_form = False
+                elif evidence.ready and evidence.code == AuthCode.READY and evidence.entry_source == "network_redirect":
+                    login_form = True
+        except CancelledError:
+            outcome = "cancelled"
         except TimeoutError:
             outcome = "timeout"
         except Exception:
             outcome = "inspection_error"
         try:
-            unchanged = checked.signature(page=True) == self.candidate().signature(page=True)
+            current = self.candidate()
+            unchanged = (checked.signature(page=True) == current.signature(page=True)
+                         and checked.signature() == current.signature())
         except (TypeError, ValueError):
             unchanged = False
         if not unchanged:
-            outcome, ready = "settings_changed", False
-            srun_evidence = None
-        if ready:
+            outcome, login_form, srun_evidence, evidence = "settings_changed", None, None, None
+        if login_form is not None and not checked.enabled:
             try:
-                cfg = dataclasses.replace(self.config, page_verified=True)
+                cfg = checked.with_observation(login_form=login_form)
                 self._commit_profiles(self.profiles.with_config(cfg))
             except (OSError, ValueError):
-                outcome, ready = "configuration_save_failed", False
-                srun_evidence = None
+                outcome, login_form, srun_evidence, evidence = "configuration_save_failed", None, None, None
 
         if srun_evidence is not None:
             code = srun_evidence.status.value
-            detail = ("页面结构已确认，可以继续保存账号。" if ready else
-                      "当前已在线。下次出现深澜登录表单时请再检查。"
-                      if code == "authenticated" else report_explanation(code))
+            detail = report_explanation(code)
         else:
-            code = outcome or evidence.code.value
+            code = outcome or inspection_code(evidence.code.value, evidence.detail)
             detail = report_explanation(outcome or evidence.detail or code)
-            if evidence is not None and not outcome and evidence.detail in {"already_online", "navigation_away"}:
-                code = evidence.detail
+        if checked.enabled:
+            detail += " 本次仅自检，不更改守护设置。"
+        elif login_form is not None:
+            if self.config.prechecked and not login_form:
+                detail = ("已确认校园网会话。" if srun_evidence else
+                          f"网卡、直连路由和 {len(checked.probes)} 项联网检查均通过。")
+                detail += "可直接开启；首次登录前会自动核对站点和表单，匹配后才会提交密码。"
+            elif self.config.prechecked:
+                detail = "已确认登录表单。可以开启自动重连，登录后将自动复查外网。"
+            else:
+                detail = "登录页和连接设置已就绪，可以继续保存账号。本次未测试密码。"
         self.page_var.set(report_conclusion(code)[0])
         self.page_detail_var.set(detail)
         try:
@@ -665,6 +718,19 @@ class DesktopApp:
         if self.ui.active_page == "reports":
             self.ui.refresh_reports_list()
 
+    def _finish_setup(self, checked):
+        # A queued observation must never revive a paused or replaced profile.
+        if self._stopping or checked is not self.config or not checked.enabled or not checked.prechecked:
+            return
+        cfg = checked.with_observation(login_form=not checked.page_verified)
+        try:
+            self._commit_profiles(self.profiles.with_config(cfg))
+        except OSError:
+            self.report_var.set("自动核验结果未能保存，后续会重新核验。")
+            return
+        if not self.verify_running:
+            self._reset_page_result()
+
     def save_connection(self, *, enable=False, use_form=True):
         if self.connection_busy or (self.active_enabled and use_form):
             return
@@ -685,8 +751,12 @@ class DesktopApp:
                 profile_vault(cfg).set(username, password)
                 self.username.set("")
                 self.password.set("")
-            elif enable:
-                profile_vault(cfg).get()
+            if enable:
+                # A successful write alone doesn't guarantee that this build can read it back.
+                saved = profile_vault(cfg).get()
+                if editing and (saved.username != username or saved.password != password):
+                    raise ValueError("credential_readback_failed")
+                del saved
         except Exception as exc:
             self.password.set("")
             self.error(credential_error_code(exc))
@@ -702,7 +772,7 @@ class DesktopApp:
         self._refresh_account()
         self._reset_page_result()
         self.connection_message = "已开启自动重连。" if enable else "已保存设置，自动重连已暂停。"
-        self.ui.refresh_connection()
+        self.ui.update_guard_status(self.last_guard_status)
 
     def resume(self):
         if self.connection_busy:
@@ -712,9 +782,9 @@ class DesktopApp:
             if not self.profiles.binding.ready(self.profiles.access):
                 raise ValueError("setup_not_verified")
         except ValueError:
-            self.ui.open_connection_step(0 if not self.profiles.binding.ready(self.profiles.access)
-                                         else 1 if not self.config.page_verified or not self.config.probes_verified else 2)
-            self.error("setup_not_verified")
+            self.root.deiconify()
+            self.root.lift()
+            self.ui.open_connection_step(0 if not self.profiles.binding.ready(self.profiles.access) else 1)
             return
         self.save_connection(enable=True, use_form=False)
 
@@ -758,6 +828,30 @@ class DesktopApp:
         self.manual_future = future
         future.add_done_callback(lambda f: self.events.put(("manual_done", f)))
         self.detail_var.set("自动重连已暂停。请在打开的窗口中登录或完成验证码，窗口最多保留 5 分钟。")
+
+    def run_simulation(self):
+        if self._stopping or self.simulation_future is not None:
+            return
+        from .smoke import simulate_reconnect
+        self.ui.simulate_button.configure(text="演练中…", state="disabled")
+        self.simulation_status.set("正在启动本机模拟门户…")
+        operation = simulate_reconnect(lambda text: self.events.put(("simulation_progress", text)))
+        self.simulation_future = asyncio.run_coroutine_threadsafe(asyncio.wait_for(operation, 60), self.loop)
+        self.simulation_future.add_done_callback(lambda f: self.events.put(("simulation_done", f)))
+
+    def _finish_simulation(self, future):
+        self.simulation_future = None
+        self.ui.simulate_button.configure(text="再次演练", state="normal")
+        try:
+            passed = future.result()
+        except TimeoutError:
+            self.simulation_status.set("演练超时。请关闭占用资源的程序后重试。")
+            return
+        except Exception:
+            passed = False
+        self.simulation_status.set(
+            "演练通过：已识别模拟掉线、登录并还原模拟代理。未测试真实门户和密码。" if passed else
+            "演练未通过。请检查运行包是否完整、浏览器是否可启动。无需修改真实密码。")
 
     def open_logs(self):
         try:
@@ -983,6 +1077,12 @@ class DesktopApp:
                      "logs": self.open_logs, "reports": self.open_reports, "quit": self.quit}[kind]()
                 elif kind == "verified":
                     self.verified_result(*value)
+                elif kind == "setup_verified":
+                    self._finish_setup(value)
+                elif kind == "simulation_progress" and not self._stopping:
+                    self.simulation_status.set(value)
+                elif kind == "simulation_done" and not self._stopping:
+                    self._finish_simulation(value)
                 elif kind == "network_bound":
                     self._finish_binding(value)
                 elif kind == "verify_phase" and self.verify_running:

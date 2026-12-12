@@ -11,10 +11,11 @@ class NetworkChanged(Exception):
 
 class Guard:
     def __init__(self, config, network, probes, auth, coordinator, vault, callback=None,
-                 clock=time.monotonic, sleep=asyncio.sleep):
+                 clock=time.monotonic, sleep=asyncio.sleep, *, on_setup_verified=None):
         self.config, self.network, self.probes, self.auth = config, network, probes, auth
         self.coordinator, self.vault = coordinator, vault
         self.callback = callback or (lambda _: None)
+        self.on_setup_verified = on_setup_verified or (lambda _: None)
         self.clock, self.sleep = clock, sleep
         self.failures = 0
         self.retry = 0
@@ -93,12 +94,24 @@ class Guard:
                     task.cancel()
             await asyncio.gather(operation, watcher, return_exceptions=True)
 
+    async def _observe_online(self, snapshot):
+        # A captive-first setup still needs a positive check on the same direct network.
+        if (self.config.prechecked and self.config.page_verified and snapshot.index
+                and snapshot.route_index == snapshot.index):
+            current = await self._network()
+            if (self.config.enabled and current.identity == snapshot.identity and self.config.target(current)
+                    and current.connected and current.index == snapshot.index and current.route_index == current.index):
+                self.on_setup_verified(self.config)
+
     async def _verify(self, snapshot, proxy=None):
         first = await self._guarded(self.probes.check(snapshot, proxy=proxy), snapshot)
         if not first.online:
             return False
         await self._guarded(self.sleep(self.config.verify_delay), snapshot)
-        return (await self._guarded(self.probes.check(snapshot, proxy=proxy), snapshot)).online
+        online = (await self._guarded(self.probes.check(snapshot, proxy=proxy), snapshot)).online
+        if online and not proxy:
+            await self._observe_online(snapshot)
+        return online
 
     async def _recheck_pending_login(self, snapshot):
         try:
@@ -136,10 +149,11 @@ class Guard:
 
         async def inspect_fresh(known=""):
             current_entry, failure = await discover(known)
-            evidence = failure or await self._guarded(self.auth.inspect(current_entry), snapshot)
+            evidence = failure or await self._guarded(self.auth.inspect(current_entry), snapshot,
+                                                      require_route=self.config.prechecked)
             return current_entry, evidence
 
-        if not (self.config.page_verified and self.config.probes_verified):
+        if not self.config.setup_ready:
             self.blocked = "setup_not_verified"
             return AuthCode.PAGE_CHANGED, False, adjusted
         if not snapshot.index or snapshot.route_index != snapshot.index:
@@ -169,6 +183,8 @@ class Guard:
             return evidence.code, await self._verify(snapshot), adjusted
         if not evidence.ready:
             return evidence.code, False, adjusted
+        if self.config.prechecked and evidence.code != AuthCode.READY:
+            return AuthCode.PAGE_CHANGED, False, adjusted
         current = await self._network()
         if not current.index or current.route_index != current.index:
             self.blocked = "physical_route_not_confirmed"
@@ -179,11 +195,15 @@ class Guard:
         if failure:
             return failure.code, False, adjusted
         current = await self._network()
-        if current.identity != snapshot.identity or not current.connected or not self.config.target(current):
+        if (not self.config.enabled or self.stop_event.is_set() or current.identity != snapshot.identity
+                or not current.connected or not self.config.target(current)):
             raise NetworkChanged()
         if not current.index or current.route_index != current.index:
             self.blocked = "physical_route_not_confirmed"
             return AuthCode.CANCELLED, False, adjusted
+        if self.config.prechecked and not self.config.page_verified:
+            # The first real redirect and form have now been checked, not just an online probe.
+            self.on_setup_verified(self.config)
         try:
             credentials = await asyncio.to_thread(self.vault.get)
         except Exception:
@@ -305,6 +325,7 @@ class Guard:
                 return
             batch = await self.probes.check(snapshot)
             if batch.online:
+                await self._observe_online(snapshot)
                 self.failures = self.retry = 0
                 self.emit(State.ONLINE)
                 return

@@ -2,7 +2,7 @@ import json
 import hashlib
 import os
 import tempfile
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
 
@@ -58,6 +58,8 @@ class Config:
     ])
     gateway_fingerprint: str = ""
     authentication: str = "custom"
+    precheck_signature: str = ""
+    legacy_vault_origin: str = ""
 
     def trusted(self, url: str):
         try:
@@ -86,6 +88,30 @@ class Config:
             data.extend([self.gateway_fingerprint, self.authentication])
         return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
+    def check_signature(self):
+        # Bind partial evidence to BOTH sets of rules, including which half was seen.
+        data = ["precheck-v1", self.signature(page=True), self.signature(),
+                self.page_verified, self.probes_verified]
+        return hashlib.sha256(json.dumps(data).encode()).hexdigest()
+
+    @property
+    def prechecked(self):
+        return bool(self.precheck_signature) and self.precheck_signature == self.check_signature()
+
+    @property
+    def setup_ready(self):
+        return (self.page_verified and self.probes_verified) or self.prechecked
+
+    def with_observation(self, *, login_form: bool):
+        """Record either a trusted captive form or an online check, never a password test."""
+        both_seen = self.prechecked and self.page_verified != login_form
+        checked = replace(self, page_verified=login_form or (self.page_verified and self.setup_ready),
+                          probes_verified=self.authentication == "srun" or self.probes_verified or both_seen,
+                          precheck_signature="")
+        if not checked.setup_ready:
+            checked.precheck_signature = checked.check_signature()
+        return checked
+
     def validate(self):
         if self.schema != 1 or not self.trusted(self.entry_url):
             raise ValueError("invalid_portal_configuration")
@@ -109,7 +135,7 @@ class Config:
                 raise ValueError("http_probe_requires_expected_body")
         if not any(urlsplit(p.url).scheme == "https" for p in self.probes):
             raise ValueError("https_probe_required")
-        if self.enabled and not (self.interface_guid and self.page_verified and self.probes_verified):
+        if self.enabled and not (self.interface_guid and self.setup_ready):
             raise ValueError("setup_not_verified")
 
 
@@ -124,7 +150,13 @@ def decode_config(raw):
     raw = dict(raw)
     raw["probes"] = [ProbeSpec(**p) for p in raw.get("probes", [])]
     cfg = Config(**raw)
+    # Older desktop builds used a single Windows credential per provider. Keep
+    # that slot only for the site configured at upgrade, never a newly typed one.
+    if "legacy_vault_origin" not in raw and cfg.authentication in ("custom", "telecom"):
+        cfg.legacy_vault_origin = cfg.portal_origin
     # Changes to a signed setting require a fresh check before auto-login.
+    if cfg.precheck_signature and not cfg.prechecked:
+        cfg.precheck_signature, cfg.enabled = "", False
     if cfg.page_verified and cfg.page_signature != cfg.signature(page=True):
         cfg.page_verified = cfg.enabled = False
     if cfg.probes_verified and cfg.probe_signature != cfg.signature():

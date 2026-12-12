@@ -29,7 +29,7 @@ from PIL import ImageTk
 
 
 _OUTCOME_LABELS = {
-    AuthCode.READY.value: ("已识别登录页（可自动重连）", "success"),
+    AuthCode.READY.value: ("已识别登录页", "success"),
     AuthCode.SESSION_ACTIVE.value: ("当前已在线", "success"),
     AuthCode.LOGIN_UNCONFIRMED.value: ("登录结果待确认", "warning"),
     AuthCode.PAGE_CHANGED.value: ("未匹配到登录表单", "warning"),
@@ -38,15 +38,19 @@ _OUTCOME_LABELS = {
     AuthCode.ACCOUNT_RESTRICTED.value: ("网页提示账号受限", "danger"),
     AuthCode.UNREACHABLE.value: ("无法打开登录页", "danger"),
     "cancelled": ("本次检查已结束", "neutral"),
-    "already_online": ("当前已在线", "success"),
+    "already_online": ("当前已在线 · 预检通过", "success"),
     "navigation_away": ("网页已跳离认证站点", "warning"),
-    "authenticated": ("当前已在线", "success"),
-    "login_required": ("已识别登录页（可自动重连）", "success"),
+    "authenticated": ("已确认校园网会话", "success"),
+    "login_required": ("已识别登录页", "success"),
     "captcha_required": ("网页要求验证码", "warning"),
     "unrecognized_page": ("未匹配到登录表单", "warning"),
     "invalid_srun_entry": ("深澜入口网址有误", "danger"),
     "wired_route_not_confirmed": ("登录页的直连路由未确认", "danger"),
     "portal_unavailable": ("无法打开登录页", "danger"),
+    "network_identity_not_confirmed": ("未连上已绑定的网络", "warning"),
+    "physical_route_not_confirmed": ("登录页未确认直连", "warning"),
+    "fresh_entry_unavailable": ("外网检查未通过，未发现登录页", "warning"),
+    "untrusted_entry": ("登录页跳转到了其他站点", "warning"),
     "network_changed": ("检查期间网络发生变化", "warning"),
     "timeout": ("检查超时", "danger"),
     "inspection_error": ("检查失败", "danger"),
@@ -56,13 +60,16 @@ _OUTCOME_LABELS = {
 }
 
 _DETAIL_LABELS = {
+    "cancelled": "检查已取消，未提交账号密码。",
     "ready": "已找到唯一可用的账号框、密码框和登录按钮。",
     "navigation_away": "网页已跳离认证站点，请确认登录网址或当前联网状态。",
-    "already_online": "当前已经联网。下次出现登录表单时可重新检查。",
+    "already_online": "绑定网络、直连路由和外网检查均通过。未打开登录页，未验证密码。",
+    "authenticated": "校园网会话有效，本次未测试登录表单或密码。",
+    "login_required": "已找到校园网登录表单。本次未测试密码。",
     "network_identity_not_confirmed": "请接入绑定的网络，并等待系统获取 IP 和网关。",
     "physical_route_not_confirmed": REASONS["physical_route_not_confirmed"],
     "wired_route_not_confirmed": REASONS["physical_route_not_confirmed"],
-    "fresh_entry_unavailable": "未收到当前网络提供的登录跳转。请检查网络和登录网址。",
+    "fresh_entry_unavailable": "请先确认能否正常上网。能上网时，检查高级设置中的探测网址；否则请核对官方登录网址。",
     "untrusted_entry": "登录跳转到了其他站点，请核对可信站点源。",
     "network_changed": "检查期间网络发生变化，请在连接稳定后重试。",
     "captcha": REASONS["captcha"],
@@ -112,12 +119,14 @@ def _read_report(path):
     return result
 
 
-def _report_code(data):
-    detail = data.get("detail")
-    outcome = data.get("outcome") or data.get("status")
-    if detail == "already_online":
-        return "already_online"
+def inspection_code(outcome, detail):
+    if isinstance(detail, str) and detail in _OUTCOME_LABELS:
+        return detail
     return outcome if isinstance(outcome, str) else "inspection_error"
+
+
+def _report_code(data):
+    return inspection_code(data.get("outcome") or data.get("status"), data.get("detail"))
 
 
 class PortalRelinkUI:
@@ -345,6 +354,8 @@ class PortalRelinkUI:
         if refresh and key == "reports":
             self.refresh_reports_list()
         elif refresh and key == "overview":
+            self._refresh_hero_tone(self.app.last_guard_status)
+            self._refresh_step_cards()
             self.app.request_telemetry_refresh()
         elif key == "connect":
             self.refresh_connection()
@@ -605,7 +616,7 @@ class PortalRelinkUI:
 
     def _build_connection_page(self, parent):
         app, b = self.app, self.binder
-        self._page_header(parent, "连接与认证", "绑定要守护的网络，再检查登录方式并保存账号。")
+        self._page_header(parent, "连接与认证", "联网时就能完成设置，无需断网或退出账号。")
         self.connection_steps = [self._section_wrap(parent) for _ in range(3)]
         bind = Card(self.connection_steps[0], b, title="第一步 · 绑定要守护的网络")
         bind.pack(fill="x")
@@ -630,17 +641,18 @@ class PortalRelinkUI:
 
         self.portal_checks = self._surface_frame(portal.body)
         self.portal_checks.pack(fill="x")
-        self.verify_button = ModernButton(self.portal_checks, b, variant="primary", height=33, command=app.verify_page)
-        self.verify_button.pack(anchor="w")
+        check_actions = self._surface_frame(self.portal_checks)
+        check_actions.pack(fill="x")
+        self.verify_button = ModernButton(check_actions, b, variant="primary", height=33, command=app.verify_page)
+        self.verify_button.pack(side="left", padx=(0, b.px(8)))
+        self.next_button = ModernButton(check_actions, b, text="下一步：账号与开启 ›", variant="primary", height=33,
+                                        command=lambda: self.open_connection_step(2))
+        self.cancel_button = ModernButton(check_actions, b, text="取消检查", variant="secondary", height=33,
+                                          command=app.cancel_verification)
         self.page_summary_lbl = self._surface_label(self.portal_checks, variable=app.page_var, bold=True, wrap=470)
         self.page_summary_lbl.pack(fill="x", pady=(b.px(8), b.px(3)))
         self._surface_label(self.portal_checks, variable=app.page_detail_var, muted=True, wrap=470).pack(fill="x")
         self.verify_progress = SmoothProgressBar(self.portal_checks, b)
-        self.probes_check = ModernCheckbutton(
-            self.portal_checks, b, text="已验证连通性探测",
-            subtitle="请确认登录前检查会失败或跳转，登录后配置的检查网址均可正常访问。",
-            variable=app.probes_var,
-        )
         report_bar = self._surface_frame(self.portal_checks)
         report_bar.pack(fill="x", pady=(b.px(5), 0))
         self.report_button = ModernButton(report_bar, b, text="打开诊断报告目录", variant="ghost", height=29,
@@ -734,36 +746,39 @@ class PortalRelinkUI:
         self.bound_details.configure(text=f"网卡标识 {binding.guid}" if ready else "")
         self.bind_button.configure(text="读取并绑定当前 Wi-Fi" if access == "wifi" else "检测并绑定有线网口", state=state)
         self.auth_hint.configure(text={
-            "srun": "使用内置深澜登录方式。首次使用时，请先检查登录页。",
-            "telecom": "填写这条网络实际弹出的电信登录网址，再验证登录表单。账号单独保存。",
-            "custom": "填写登录页或同站点入口的完整网址。",
+            "srun": "使用内置深澜入口。已登录时会识别当前校园网会话。",
+            "telecom": "填写电信官方登录网址，不要使用带有临时会话参数的跳转链接。",
+            "custom": "填写官方登录页或同站点入口的完整网址，不要使用临时跳转链接。",
         }[auth])
         if auth == "srun":
             self.generic_advanced.pack_forget()
             self.entry_box.pack_forget()
             self.srun_advanced.pack(fill="x")
-            self.probes_check.pack_forget()
         else:
             self.srun_advanced.pack_forget()
             self.generic_advanced.pack(fill="x")
             self.entry_box.pack(before=self.portal_checks, fill="x")
-            if not self.probes_check.winfo_manager():
-                self.probes_check.pack(fill="x", pady=(b.px(6), 0))
         self.advanced_button.configure(text="收起高级设置 ▴" if self.advanced_open else "高级设置 ▾")
         if self.advanced_open:
             self.advanced_box.pack(fill="x", pady=(b.px(8), 0))
         else:
             self.advanced_box.pack_forget()
+        checked = ready and app.form_ready
         self.verify_button.configure(
-            text="正在检查…" if app.verify_running else
-                 "检查门户连通性" if auth == "srun" else "验证登录页（不提交）",
-            state=state if ready else "disabled",
-        )
+            text="正在检查…" if app.verify_running else "运行只读自检" if enabled else
+                 "重新检查" if checked else "检查连接（不提交密码）",
+            variant="secondary" if checked and not enabled else "primary",
+            state="normal" if ready and not busy else "disabled")
+        if checked and not busy and not enabled:
+            self.next_button.pack(side="left")
+        else:
+            self.next_button.pack_forget()
         if app.verify_running:
+            self.cancel_button.pack(side="left")
             self.verify_progress.pack(fill="x", pady=(b.px(6), 0))
         else:
+            self.cancel_button.pack_forget()
             self.verify_progress.pack_forget()
-        self.probes_check.set_enabled(state == "normal")
         for entry in (self.entry_url, self.srun_entry_url, *self.advanced_entries, self.account_input, self.password_entry):
             entry.entry.configure(state=state)
         saved = app.saved_username
@@ -791,7 +806,14 @@ class PortalRelinkUI:
         else:
             self.pause_to_edit.pack_forget()
             self.connection_save.pack(side="left")
-        self.connection_notice.configure(text="暂停自动重连后可以修改连接设置。" if enabled else app.connection_message)
+        notice = app.connection_message
+        if enabled:
+            notice = "自动重连已开启。暂停后可以修改连接设置。"
+        elif not checked and not notice:
+            notice = "请先绑定要守护的网络。" if not ready else "请先检查连接。无需断网，也可以先保存设置。"
+        elif not notice and app.config.prechecked and not app.config.page_verified:
+            notice = "开启后，首次需要登录时会自动检查登录表单，匹配后才会提交密码。"
+        self.connection_notice.configure(text=notice)
 
     def _build_settings_page(self, parent):
         app, b = self.app, self.binder
@@ -842,7 +864,17 @@ class PortalRelinkUI:
     # ------------------------------------------------------------------
     def _build_reports_page(self, parent):
         b = self.binder
-        self._page_header(parent, "诊断与日志", "手动打开登录页会暂停自动重连，方便你登录或完成验证码。")
+        self._page_header(parent, "诊断与日志", "无需断网即可演练重连流程。真实网络的检查结果见下方报告。")
+
+        simulation = Card(self._section_wrap(parent, bottom=10), b, pad_x=16, pad_y=12)
+        simulation.pack(fill="x")
+        self.simulate_button = ModernButton(simulation.body, b, text="模拟重连", variant="primary", height=33,
+                                             command=self.app.run_simulation)
+        self.simulate_button.pack(side="right", padx=(b.px(10), 0))
+        explanation = self._surface_frame(simulation.body)
+        explanation.pack(side="left", fill="x", expand=True)
+        self._surface_label(explanation, "本机演练 · 不测试真实账号", bold=True).pack(anchor="w")
+        self._surface_label(explanation, variable=self.app.simulation_status, muted=True, wrap=365).pack(anchor="w")
 
         # Top Action Card
         w1 = self._section_wrap(parent)
@@ -852,10 +884,10 @@ class PortalRelinkUI:
         bar.pack(fill="x")
         b.register(lambda p: bar.configure(bg=p.surface))
 
-        ModernButton(bar, b, text="刷新列表", icon="refresh", variant="primary", height=32, command=self.refresh_reports_list).pack(side="left", padx=(0, b.px(8)))
+        ModernButton(bar, b, text="刷新列表", icon="refresh", variant="secondary", height=32, command=self.refresh_reports_list).pack(side="left", padx=(0, b.px(8)))
         ModernButton(bar, b, text="打开诊断报告目录", icon="folder", variant="secondary", height=32, command=self.app.open_reports).pack(side="left", padx=(0, b.px(8)))
         ModernButton(bar, b, text="打开日志目录", icon="folder", variant="secondary", height=32, command=self.app.open_logs).pack(side="left", padx=(0, b.px(8)))
-        ModernButton(bar, b, text="手动打开登录页", variant="secondary", height=32, command=self.app.manual).pack(side="left")
+        ModernButton(bar, b, text="暂停并手动登录", variant="secondary", height=32, command=self.app.manual).pack(side="left")
 
         # Reports Browser + Detail Viewer
         w2 = self._section_wrap(parent)
@@ -1056,8 +1088,14 @@ class PortalRelinkUI:
             if status and status.state in (State.USER_ACTION, State.RESTORE_PENDING, State.PROXY_FAULT):
                 return "恢复自动重连", app.resume, "primary"
             return "暂停自动重连", app.pause, "secondary"
+        if not app.profiles.binding.ready(app.profiles.access):
+            return "去绑定网络", lambda: self.open_connection_step(0), "primary"
+        if not app.form_ready:
+            return "去检查连接", lambda: self.open_connection_step(1), "primary"
         if from_form:
             return "保存并开启自动重连", lambda: app.save_connection(enable=True), "primary"
+        if not app.saved_username or app.changing_credentials:
+            return "去填写账号", lambda: self.open_connection_step(2), "primary"
         return "开启自动重连", app.resume, "primary"
 
     def _refresh_hero_tone(self, status):
@@ -1084,11 +1122,21 @@ class PortalRelinkUI:
                 title = "需要处理：网页要求验证码"
         elif not app.active_enabled:
             title, badge, short, tone = LABELS[State.PAUSED], "已暂停", "已暂停", "neutral"
-            detail = ("可随时开启自动重连，或手动打开登录页。" if app.config.page_verified else
-                      "完成下方三步设置后，即可开启自动重连。")
+            if not app.profiles.binding.ready(app.profiles.access):
+                detail = "先绑定要守护的网线或 Wi-Fi。已联网也可以设置。"
+            elif not app.form_ready:
+                detail = "选择认证方式并检查连接，无需断网或退出账号。"
+            elif not app.saved_username or app.changing_credentials:
+                detail = "连接检查已通过。填写账号密码后即可开启自动重连。"
+            elif app.config.prechecked and not app.config.page_verified:
+                detail = "可以开启自动重连，首次登录前会自动核对表单。"
+            else:
+                detail = "可随时开启自动重连。"
         elif state == State.ONLINE:
             title, badge, short, tone = "网络正常，自动重连已开启", "守护中", "在线", "success"
-            detail = "连接断开后，程序会自动检查并尝试重新登录。"
+            detail = ("预检通过。首次需要登录时会自动核对表单，匹配后才会提交密码。"
+                      if app.config.prechecked and not app.config.page_verified else
+                      "连接断开后，程序会自动检查并尝试重新登录。")
         else:
             title = "正在检测网络连通性" if state == State.PAUSED else LABELS[state]
             badge, short, tone = "正在处理", "检测中", "warning"
@@ -1103,6 +1151,7 @@ class PortalRelinkUI:
         self.hero_meta_lbl.configure(text=f"当前方案：{access}直连 · {auth}{suffix}" if access == "有线" else
                                      f"当前方案：{access} · {auth}{suffix}")
         button, command, variant = self._reconnect_action(status)
+        self.hero_manual_btn.configure(text="暂停并手动登录" if app.active_enabled else "手动打开登录页")
         self.hero_toggle_btn.configure(text=button, command=command, variant=variant,
                                        state="disabled" if app.connection_busy else "normal")
 
@@ -1111,12 +1160,16 @@ class PortalRelinkUI:
         binding, access = app.profiles.binding, app.profiles.access
         auth = AUTH_LABELS[app.profiles.authentication]
         network_ready = binding.ready(access)
-        auth_ready = app.config.page_verified and app.config.probes_verified
+        auth_ready = app.form_ready
+        auth_status = "待检查连接"
+        if auth_ready:
+            auth_status = "已就绪"
+            if app.config.prechecked:
+                auth_status = "待复查外网" if app.config.page_verified else "预检通过"
         network_name = binding.ssid if access == "wifi" else binding.alias or "有线网口"
         steps = (
             (f"已绑定：{network_name}" if network_ready else "待绑定网络", network_ready),
-            (f"{auth}（已就绪）" if auth_ready else f"{auth}（待确认检测）" if app.config.page_verified else
-             f"{auth}（待验证登录页）", auth_ready),
+            (f"{auth}（{auth_status}）", auth_ready),
             (f"已保存账号：{app.saved_username}" if app.saved_username else "待填写账号密码", bool(app.saved_username)),
         )
         for item, (value, ready) in zip(self.step_cards, steps):

@@ -1,10 +1,12 @@
 """Offline end-to-end acceptance using loopback only and simulated proxy settings."""
 import asyncio
 import dataclasses
+import logging
 import secrets
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.parse import parse_qs, urlsplit
 from http.cookies import SimpleCookie
 
@@ -104,7 +106,7 @@ class MockPortal:
                 else:
                     self.send("", 303, "/login?wrong=1")
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True)
         self.origin = "http://127.0.0.1:" + str(self.server.server_port)
 
     def __enter__(self):
@@ -204,34 +206,65 @@ async def smoke(directory: Path):
     cases["credential_readback"] = vault.get() == Credentials("test-account", "test-password")
     vault.delete()
     cases["credential_simulated_cleanup"] = not credential_store.data
+    cases.update(await _exercise_reconnect(directory, lambda _: None, include_report=True))
+    return {"ok": all(cases.values()), "cases": cases, "tk_version": tcl_version,
+            "model_calls": 0, "external_network_calls": 0, "real_credentials_used": False,
+            "real_proxy_changed": False, "real_login_tested": False, "credential_store_simulated": True}
+
+
+async def simulate_reconnect(progress):
+    """Run independently of the desktop guard, including its vault, profile and recovery journal."""
+    with TemporaryDirectory(prefix="portal-relink-demo-") as directory:
+        cases = await _exercise_reconnect(Path(directory), progress, include_report=False)
+        return all(cases.values())
+
+
+async def _exercise_reconnect(directory, progress, *, include_report):
+    cases = {}
     with MockPortal(require_bootstrap=True) as portal:
         # This config exists only in memory; it can never enable production auto-auth.
-        cfg = Config(enabled=True, interface_guid="offline-fixture", ssid="offline-fixture",
-                     page_verified=True, probes_verified=True,
+        cfg = Config(interface_guid="offline-fixture", ssid="offline-fixture",
                      portal_origin=portal.origin, entry_url=portal.origin + "/login", auth_path="/login", failure_threshold=1,
                      verify_delay=0, probes=[ProbeSpec(portal.origin + "/internet", body="ONLINE")])
         auth = BrowserAuthenticator(cfg, directory / "smoke-browser")
         snapshot = MockNetwork().snapshot(cfg)
         probes = Connectivity(cfg, bootstrap_url=portal.origin + "/bootstrap")
+        progress("1/3 · 模拟正常联网，检查是否会误登录…")
+        portal.online = True
+        online = await inspect_current_login(cfg, MockNetwork(), probes, auth)
+        cases["online_precheck"] = online.code == AuthCode.ONLINE_CHECKED and not online.ready
+        cfg = cfg.with_observation(login_form=False)
+        cfg.enabled = True
+        probes.config = auth.config = cfg
+        system = MockSystem()
+        journal = JournalStore(directory / "smoke-journal.json", encrypt=False)
+        coordinator = ProxyCoordinator(system, MockClash(), journal)
+        verified = []
+        guard = Guard(cfg, MockNetwork(), probes, InitialInterference(auth), coordinator, MockVault(),
+                      on_setup_verified=verified.append)
+        guard.log = logging.getLogger("portal_relink_simulation")
+        await guard.tick()
+        cases["no_login_during_precheck"] = (guard.status.state == State.ONLINE and not verified
+                                             and not portal.initializations and not portal.submissions)
+        progress("2/3 · 模拟掉线，检查表单和验证码处理…")
+        portal.online = False
         cases["portal_redirect_not_online"] = not (await probes.check(snapshot)).online
         evidence = await inspect_current_login(cfg, MockNetwork(), probes, auth)
         cases["unique_login_controls"] = evidence.ready
         cases["fresh_entry_initialization"] = portal.initializations == 1 and evidence.entry_source == "network_redirect"
-        report_path = ReportStore(directory / "reports").save(evidence)
-        cases["local_inspection_report"] = report_path.exists() and bool(evidence.structure[0]["visible_buttons"])
-        # CredRead converts LastWritten with the same native FILETIME helper.
-        # Trigger that lazy win32timezone import without reading any credentials.
-        import win32file
-        cases["windows_native_filetime_conversion"] = bool(win32file.FindFilesW(str(report_path)))
+        if include_report:
+            report_path = ReportStore(directory / "reports").save(evidence)
+            cases["local_inspection_report"] = report_path.exists() and bool(evidence.structure[0]["visible_buttons"])
+            # Exercise the native FILETIME conversion without reading any credentials.
+            import win32file
+            cases["windows_native_filetime_conversion"] = bool(win32file.FindFilesW(str(report_path)))
         captcha_probes = Connectivity(cfg, bootstrap_url=portal.origin + "/bootstrap?captcha=1")
         captcha_entry = await captcha_probes.discover_entry(snapshot)
         cases["captcha_no_submission"] = (await auth.inspect(captcha_entry.portal_url)).code == AuthCode.CAPTCHA and portal.submissions == 0
-        system = MockSystem()
-        journal = JournalStore(directory / "smoke-journal.json", encrypt=False)
-        coordinator = ProxyCoordinator(system, MockClash(), journal)
-        guard = Guard(cfg, MockNetwork(), probes, InitialInterference(auth), coordinator, MockVault())
+        progress("3/3 · 用测试账号重连，复查模拟网络和代理还原…")
         before_auth = portal.initializations
         await guard.tick()
+        cases["first_form_verified"] = verified == [cfg]
         cases["offline_auto_auth"] = guard.status.state == State.ONLINE and portal.submissions == 1
         cases["fresh_flow_before_submission"] = portal.initializations == before_auth + 2
         cases["proxy_restored"] = system.writes == [1, 3] and not coordinator.pending()
@@ -241,6 +274,4 @@ async def smoke(directory: Path):
         await coordinator.disable_system()
         restarted = ProxyCoordinator(system, MockClash(), journal)
         cases["restart_compensation"] = (await restarted.restore()).complete and system.state.flags == 3
-    return {"ok": all(cases.values()), "cases": cases, "tk_version": tcl_version,
-            "model_calls": 0, "external_network_calls": 0, "real_credentials_used": False,
-            "real_proxy_changed": False, "real_login_tested": False, "credential_store_simulated": True}
+    return cases

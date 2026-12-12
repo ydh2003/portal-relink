@@ -41,6 +41,29 @@ async def test_browser_offline_end_to_end(tmp_path):
     assert result["external_network_calls"] == 0
     assert not result["real_proxy_changed"]
     assert result["cases"]["windows_native_filetime_conversion"]
+    assert result["cases"]["online_precheck"] and result["cases"]["first_form_verified"]
+
+
+@pytest.mark.skipif(not ready(), reason="bundled browser not downloaded")
+async def test_desktop_simulation_uses_only_loopback_and_temporary_data(tmp_path, monkeypatch):
+    import tempfile
+    from internet_guard import smoke as offline
+    from internet_guard.probes import Connectivity
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("simulation must not access the Windows vault or save production reports")
+
+    async def loopback_only(_self, hostname):
+        assert hostname == "127.0.0.1"
+        return (hostname,)
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(offline, "CredentialVault", forbidden)
+    monkeypatch.setattr(offline, "ReportStore", forbidden)
+    monkeypatch.setattr(Connectivity, "_resolve", loopback_only)
+    phases = []
+    assert await offline.simulate_reconnect(phases.append)
+    assert len(phases) == 3 and not list(tmp_path.glob("portal-relink-demo-*"))
 
 
 @pytest.mark.skipif(not ready(), reason="bundled browser not downloaded")

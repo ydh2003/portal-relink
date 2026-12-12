@@ -104,7 +104,8 @@ def connection_app(config, *, username="", password=""):
     app.profiles = Profiles().with_binding(NetworkBinding(config.interface_guid, "WLAN", config.ssid))
     app._binding_running = app.verify_running = app._stopping = app.changing_credentials = False
     app.username, app.password = Variable(username), Variable(password)
-    app.ui = SimpleNamespace(refresh_connection=lambda: None)
+    app.ui = SimpleNamespace(update_guard_status=lambda _: None)
+    app.last_guard_status = None
     app._reset_page_result = lambda: None
     app._refresh_account = lambda: None
     return app
@@ -135,6 +136,19 @@ def test_save_credentials_failure_clears_input_and_reports_safe_reason(monkeypat
     app._commit_profiles = lambda *_args, **_kwargs: pytest.fail("a failed save cannot change the profile")
     app.save_connection()
     assert app.password.get() == "" and errors == ["credential_format_error"]
+
+
+def test_enable_checks_newly_written_credentials_before_starting(monkeypatch):
+    cfg = Config(interface_guid="test-guid", ssid="wifi").with_observation(login_form=False)
+    app = connection_app(cfg, username="user", password="test-password")
+    app.candidate = lambda: cfg
+    errors = []
+    app.error = errors.append
+    app._commit_profiles = lambda *_args, **_kwargs: pytest.fail("bad readback must not enable guard")
+    vault = SimpleNamespace(set=lambda *_: None, get=lambda: Credentials("user", "not-the-saved-password"))
+    monkeypatch.setattr(desktop, "profile_vault", lambda _: vault)
+    app.save_connection(enable=True)
+    assert not app.password.get() and errors == ["credential_vault_unavailable"]
 
 
 def test_dialog_displays_chinese_reason_not_raw_exception(monkeypatch):

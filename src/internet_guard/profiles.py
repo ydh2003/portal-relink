@@ -1,4 +1,5 @@
 """Desktop network bindings, authentication profiles and their on-disk migration."""
+import hashlib
 import json
 from dataclasses import asdict, dataclass, field, replace
 from urllib.parse import urlsplit
@@ -31,6 +32,7 @@ class NetworkBinding:
                         gateway_fingerprint=self.gateway_fingerprint)
         if bound.signature(page=True) != cfg.signature(page=True):
             bound.page_verified = bound.enabled = False
+            bound.precheck_signature = ""
         if bound.signature() != cfg.signature():
             bound.probes_verified = bound.enabled = False
         return bound
@@ -144,4 +146,7 @@ def profile_components(access, config, native, directory):
 def profile_vault(config):
     if config.authentication == "srun":
         return srun_vault(config.entry_url)
-    return CredentialVault(target="InternetGuard/telecom" if config.authentication == "telecom" else None)
+    target = "InternetGuard/telecom" if config.authentication == "telecom" else CredentialVault.target
+    if config.portal_origin not in (config.legacy_vault_origin, Config.portal_origin):
+        target += "/" + hashlib.sha256(config.portal_origin.encode()).hexdigest()
+    return CredentialVault(target=target)

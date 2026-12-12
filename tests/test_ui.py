@@ -58,7 +58,9 @@ def test_settings_default_disabled_and_clean_shutdown(tmp_path, monkeypatch):
     assert not app.config.enabled
     assert not app.profiles.binding.ready("wifi")
     assert app.vars["entry_url"].get() == ""
-    assert not app.probes_var.get()
+    assert not app.config.setup_ready
+    app.ui.hero_toggle_btn.invoke()
+    assert app.ui.active_page == "connect"
     app.root.update_idletasks()
     app.root.after(200, lambda: app.loop.call_soon_threadsafe(app.guard.stop))
     app.run()
@@ -184,6 +186,22 @@ def test_verification_progress_results_and_timeout(tmp_path, monkeypatch):
         assert last_report()["outcome"] == "settings_changed" and not last_report()["ready"]
         app.vars["entry_url"].set(app.config.entry_url)
 
+        gate.clear()
+        app.verify_page()
+        app.probe_rows[1][0].set("https://different.fixture/")
+        gate.set()
+        pump(lambda: not app.verify_running)
+        assert last_report()["outcome"] == "settings_changed" and not app.config.setup_ready
+        app.probe_rows[1][0].set(app.config.probes[1].url)
+
+        gate.clear()
+        app.verify_page()
+        app.ui.cancel_button.invoke()
+        pump(lambda: not app.verify_running)
+        assert last_report()["outcome"] == "cancelled" and "已取消" in app.page_detail_var.get()
+        assert not app.config.setup_ready and not app.ui.cancel_button.winfo_manager()
+        gate.set()
+
         app.VERIFY_TIMEOUT = 0.05
         async def slow(_self, _entry):
             await asyncio.sleep(10)
@@ -254,7 +272,8 @@ def test_verification_progress_results_and_timeout(tmp_path, monkeypatch):
         pump(lambda: not app.verify_running)
         assert "当前已在线" in app.page_var.get()
         assert last_report()["detail"] == "already_online"
-        assert not app.config.page_verified and not app.config.enabled
+        assert last_report()["outcome"] == "already_online" and not last_report()["ready"]
+        assert app.config.page_verified and app.config.probes_verified and not app.config.enabled
         monkeypatch.setattr(Connectivity, "check", captive)
         report_count = len(reports())
 
@@ -269,6 +288,137 @@ def test_verification_progress_results_and_timeout(tmp_path, monkeypatch):
         app.run()
         app.thread.join(timeout=5)
     assert not app.thread.is_alive()
+
+
+def test_online_setup_selfcheck_and_deferred_verification(tmp_path, monkeypatch):
+    if isolated_ui_case("test_online_setup_selfcheck_and_deferred_verification", tmp_path):
+        return
+    from unittest.mock import Mock
+    import pystray
+    from internet_guard import app as desktop, smoke
+    from internet_guard.config import Config, ConfigStore
+    from internet_guard.models import AuthCode, Credentials, FormEvidence, ProbeBatch, ProbeKind, ProbeResult, State
+    from internet_guard.network import WindowsNetwork
+    from internet_guard.probes import Connectivity
+    from internet_guard.security import CredentialVault
+    from internet_guard.srun import SessionStatus, SrunEvidence
+    from conftest import FakeClash, FakeNetwork, FakeSystem
+
+    monkeypatch.setattr(pystray, "Icon", Mock())
+    monkeypatch.setattr(WindowsNetwork, "snapshot", lambda *_: FakeNetwork().current)
+    monkeypatch.setattr(desktop, "WinInetProxy", FakeSystem)
+    monkeypatch.setattr(desktop, "ClashClient", lambda _: FakeClash())
+    accounts = {}
+    monkeypatch.setattr(CredentialVault, "set", lambda v, u, p: accounts.update({v.target: Credentials(u, p)}))
+    monkeypatch.setattr(CredentialVault, "get", lambda v: accounts[v.target])
+    monkeypatch.setattr(CredentialVault, "saved_username", lambda v: accounts[v.target].username)
+
+    async def online(*_, **kwargs):
+        return ProbeBatch((ProbeResult(ProbeKind.ONLINE),) * 2)
+
+    async def active(*_, **kwargs):
+        return SrunEvidence(SessionStatus.AUTHENTICATED)
+
+    monkeypatch.setattr(Connectivity, "check", online)
+    monkeypatch.setattr(desktop, "capture_page", active)
+    directory = tmp_path / "online-ui"
+    ConfigStore(directory).save(Config(interface_guid="test-guid", ssid="fixture-wifi", failure_threshold=1,
+                                       verify_delay=0, allow_proxy_adjustment=False))
+    app = desktop.DesktopApp(directory)
+    app.root.withdraw()
+    errors = []
+    monkeypatch.setattr(app, "error", errors.append)
+
+    def pump(condition):
+        deadline = time.monotonic() + 6
+        while not condition() and time.monotonic() < deadline:
+            app.root.update()
+            time.sleep(0.01)
+        assert condition()
+
+    try:
+        app.ui.hero_toggle_btn.invoke()
+        app.ui.auth_buttons["telecom"].invoke()
+        app.vars["entry_url"].set("https://login.fixture/portal/")
+        app.ui.verify_button.invoke()
+        pump(lambda: not app.verify_running)
+        assert app.config.prechecked and not app.config.page_verified and not app.config.probes_verified
+        assert not accounts and not app.active_enabled and "预检通过" in app.page_var.get()
+        assert app.ui.next_button.winfo_manager()
+        app.probe_rows[1][0].set("https://changed.fixture/")
+        assert not app.form_ready and not app.ui.next_button.winfo_manager()
+        app.probe_rows[1][0].set(app.config.probes[1].url)
+        assert app.form_ready
+        app.ui.next_button.invoke()
+        app.username.set("test-user")
+        app.password.set("test-pass")
+        app.ui.connection_toggle.invoke()
+        pump(lambda: app.last_guard_status and app.last_guard_status.state == State.ONLINE)
+        assert app.active_enabled and app.store.load_profiles().config.prechecked
+        saved = app.store.path.read_bytes()
+        app.ui.verify_button.invoke()
+        pump(lambda: not app.verify_running)
+        assert "仅自检" in app.page_detail_var.get() and app.active_enabled
+        assert app.store.path.read_bytes() == saved
+        pending = app.config
+        app.pause()
+        app._finish_setup(pending)
+        assert not app.active_enabled and app.config.prechecked
+        app.resume()
+        pump(lambda: app.guard.config is app.config)
+
+        # Simulate a real captive transition using only fake network/browser components.
+        fresh = "https://login.fixture/fresh"
+        stages = []
+
+        async def check(*_, **kwargs):
+            if not stages:
+                return ProbeBatch((ProbeResult(ProbeKind.CAPTIVE, portal_url=fresh),))
+            return await online()
+
+        async def discover(*_, **kwargs):
+            return ProbeResult(ProbeKind.CAPTIVE, portal_url=fresh)
+
+        async def inspect(entry):
+            stages.append(("inspect", entry))
+            return FormEvidence(True, AuthCode.READY)
+
+        async def authenticate(credentials, entry):
+            stages.append(("login", entry))
+            return AuthCode.SUBMITTED
+
+        monkeypatch.setattr(app.guard.probes, "discover_entry", discover)
+        monkeypatch.setattr(app.guard.auth, "inspect", inspect)
+        monkeypatch.setattr(app.guard.auth, "authenticate", authenticate)
+        monkeypatch.setattr(app.guard.probes, "check", check)
+        app.refresh_status()
+        pump(lambda: app.config.page_verified and app.last_guard_status.state == State.ONLINE)
+        assert stages == [("inspect", fresh), ("login", fresh)]
+        assert app.store.load_profiles().config.probes_verified and not app.config.prechecked
+        app.pause()
+        app.vars["entry_url"].set("https://another.fixture/")
+        assert not app.saved_username and not app.form_ready
+        app.ui.auth_buttons["srun"].invoke()
+        app.ui.verify_button.invoke()
+        pump(lambda: not app.verify_running)
+        assert app.profiles.access == "wifi" and app.config.prechecked and not app.config.page_verified
+        assert "校园网会话" in app.page_var.get() and app.ui.next_button.winfo_manager()
+
+        async def simulate(progress):
+            progress("测试中")
+            return True
+
+        monkeypatch.setattr(smoke, "simulate_reconnect", simulate)
+        saved = app.store.path.read_bytes()
+        app.ui.switch_page("reports")
+        app.ui.simulate_button.invoke()
+        assert app.ui.simulate_button.cget("state") == "disabled"
+        pump(lambda: app.simulation_future is None)
+        assert "演练通过" in app.simulation_status.get() and app.store.path.read_bytes() == saved
+        assert not errors
+    finally:
+        app.root.after(100, lambda: app.loop.call_soon_threadsafe(app.guard.stop))
+        app.run()
 
 
 def test_corrupt_config_does_not_skip_recovery_worker(tmp_path, monkeypatch):
