@@ -1,11 +1,14 @@
+import asyncio
 import json
+import queue
+import time
 from dataclasses import asdict, replace
 
 import pytest
 
 from conftest import FakeNetwork
 from internet_guard.config import Config, ProbeSpec, encode_config
-from internet_guard.discovery import discover_networks
+from internet_guard.discovery import AutoSwitch, Discovery, discover_networks
 from internet_guard.models import NetworkSnapshot
 from internet_guard.network import EthernetAdapter, EthernetDiagnostics
 from internet_guard.profiles import (NetworkBinding, Profiles, ProfileStore, profile_components,
@@ -29,6 +32,153 @@ class LocalAdapters(NativeWired):
 
     def ethernet(self):
         return EthernetDiagnostics(self.cables)
+
+
+def authorize(profiles):
+    config = profiles.config.with_observation(login_form=False)
+    return profiles.with_config(config).with_auto_switch(True)
+
+
+def test_auto_switch_requires_verified_scope_and_explicit_per_network_consent(tmp_path):
+    store = ProfileStore(tmp_path)
+    plain = Profiles().with_binding(HOME)
+    with pytest.raises(ValueError, match="setup_not_verified"):
+        plain.with_auto_switch(True)
+    saved = authorize(plain).rename(HOME, "家里").with_settings(interval=35).with_binding(CAMPUS)
+    store.save_profiles(saved)
+    loaded = store.load_profiles()
+    assert not loaded.current.auto_switch and loaded.find(HOME).auto_switch
+    returned = loaded.with_binding(replace(HOME, alias="新名字"))
+    assert returned.current.auto_switch and not returned.config.enabled
+    complete = returned.with_config(returned.config.with_observation(login_form=True))
+    assert complete.current.auto_switch and complete.config.page_verified and complete.config.probes_verified
+    assert not complete.select(authentication="telecom").select(authentication="custom").current.auto_switch
+    assert not complete.forget(HOME).with_binding(HOME).current.auto_switch
+    for changes in (dict(entry_url="https://changed.fixture"), dict(probes=[ProbeSpec("https://changed.fixture")]),
+                    dict(page_verified=False), dict(network_scope="1" * 32)):
+        changed = complete.with_config(replace(complete.config, **changes))
+        assert not changed.current.auto_switch and not changed.with_config(complete.config).current.auto_switch
+
+    raw = json.loads(store.path.read_text(encoding="utf-8"))
+    record = raw["desktop"]["others"][0]
+    for value in (None, "wrong", True):
+        if value is None:
+            record.pop("auto_signature")  # legacy library
+        else:
+            record["auto_signature"] = value
+        store.path.write_text(json.dumps(raw), encoding="utf-8")
+        if value is True:
+            with pytest.raises(ValueError):
+                store.load_profiles()
+        else:
+            assert not store.load_profiles().find(HOME).auto_switch
+
+
+def test_automatic_selection_is_not_a_recommendation_or_a_route_race():
+    native = LocalAdapters()
+    both = discover_networks(native)
+    profiles = authorize(Profiles().with_binding(HOME))
+    # A manually recommended network cannot override the actual route.
+    assert both.automatic(profiles) is None
+    profiles = authorize(profiles.with_binding(WIRED, access="wired")).with_binding(HOME, access="wifi")
+    assert both.automatic(profiles).binding == WIRED
+    assert replace(both, preferred_index=15).automatic(profiles).binding == HOME
+    for index in (0, 99):
+        assert replace(both, preferred_index=index).automatic(profiles) is None
+    active = profiles.with_config(replace(profiles.config, enabled=True))
+    assert both.automatic(active) is None
+    native.wifi = (NetworkSnapshot(error="wlan_access_denied"),)
+    assert discover_networks(native).automatic(active) is None
+    native.wifi = ()
+    assert discover_networks(native).automatic(active).binding == WIRED
+    native.fingerprint = "b" * 64
+    assert discover_networks(native).automatic(active) is None
+
+
+def test_auto_switch_needs_stable_arrival_and_reliable_departure_after_pause():
+    native = LocalAdapters()
+    native.cables = ()
+    home = discover_networks(native)
+    profiles = authorize(Profiles().with_binding(HOME)).with_binding(CAMPUS)
+    gate = AutoSwitch()
+    assert gate.observe(profiles, home, now=1) is None
+    assert gate.observe(profiles, home, now=1.1) is None
+    assert gate.observe(profiles, Discovery(), now=3) is None
+    assert gate.observe(profiles, home, now=7) is None
+    assert gate.observe(profiles, home, now=33) is None  # sleep / resume
+    assert gate.observe(profiles, home, allowed=False, now=37) is None
+    assert gate.observe(profiles, home, now=41) is None
+    assert gate.observe(profiles, home, now=45).binding == HOME
+    gate.hold(home)
+    for second, sample in enumerate((home, Discovery(), home, Discovery(), Discovery(uncertain={"wifi"}),
+                                     Discovery(), home, home, Discovery(), Discovery(), home), 12):
+        assert gate.observe(profiles, sample, now=second * 4) is None
+    assert gate.observe(profiles, home, now=92).binding == HOME
+
+
+@pytest.mark.parametrize("scenario", ["late_pause", "edited", "network_changed", "revoked", "blocked",
+                                      "restore_failed", "conflict", "write_failed"])
+async def test_handoff_waits_for_old_guard_and_rechecks_before_commit(monkeypatch, recovery, scenario):
+    from unittest.mock import Mock
+    from internet_guard.app import DesktopApp
+    from internet_guard.guard import Guard
+    from internet_guard.models import State
+    from internet_guard.security import CredentialVault
+
+    app = DesktopApp.__new__(DesktopApp)
+    app.loop = asyncio.get_running_loop()
+    app.network = LocalAdapters()
+    app.network.cables = ()
+    profiles = authorize(authorize(Profiles().with_binding(HOME)).with_binding(CAMPUS))
+    app.profiles = profiles.with_config(replace(profiles.config, enabled=True))
+    app.config = app.profiles.config
+    app.guard = Guard(app.config, None, None, None, recovery, None)
+    app.events = queue.Queue()
+    app._stopping = False
+    app.discovery = discover_networks(app.network)
+    app.auto_switch = AutoSwitch()
+    now = time.monotonic()
+    app.auto_switch.observe(app.profiles, app.discovery, now=now - 4)
+    choice = app.auto_switch.observe(app.profiles, app.discovery, now=now)
+    app._automatic_allowed = lambda: scenario != "edited"
+    app._persist_profiles = Mock(side_effect=OSError())
+    app.ui = Mock()
+    app.root = Mock()
+    reads = []
+    monkeypatch.setattr(CredentialVault, "get", lambda v: reads.append((v.target, recovery.system.state.flags)))
+
+    async with app.guard.busy:
+        assert await recovery.disable_system()
+        task = asyncio.create_task(app._prepare_automatic(app.profiles, choice))
+        await asyncio.sleep(0)
+        assert recovery.system.writes == [1] and not reads and not task.done()
+        if scenario == "network_changed":
+            app.network.wifi = ()
+        elif scenario == "revoked":
+            app.profiles = app.profiles.forget(HOME)
+        elif scenario == "blocked":
+            app.guard.blocked = "captcha"
+        elif scenario == "restore_failed":
+            recovery.system.fail_restore = True
+        elif scenario == "conflict":
+            recovery.system.state = replace(recovery.system.state, server="user-edited")
+
+    if scenario in ("late_pause", "edited", "write_failed"):
+        kind, args = await asyncio.to_thread(app.events.get, True, 3)
+        assert kind == "auto_ready" and app.guard.busy.locked()
+        assert reads == [(profile_vault(profiles.with_binding(HOME).config).target, 3)]
+        if scenario == "late_pause":
+            app._hold_automatic(pause_current=True)
+        app._finish_automatic(*args)
+    await asyncio.wait_for(task, 3)
+    assert app.events.empty() and app.guard.config.ssid == CAMPUS.ssid and not app.guard.busy.locked()
+    assert app._persist_profiles.call_count == int(scenario == "write_failed")
+    if scenario == "restore_failed":
+        assert app.guard.status.state == State.RESTORE_PENDING and recovery.pending()
+    if scenario == "conflict":
+        assert app.guard.blocked == "manual_proxy_change_preserved" and recovery.system.state.server == "user-edited"
+    if scenario not in ("late_pause", "edited", "write_failed"):
+        assert not reads
 
 
 def test_discovery_prefers_known_network_then_physical_route_and_never_changes_selection():

@@ -52,6 +52,11 @@ class Guard:
             self.next_attempt = 0
         self.wake.set()
 
+    @property
+    def automatic_switch_allowed(self):
+        # use_profile clears a block; an automatic handoff must never do that implicitly.
+        return not self.blocked and self.status.state not in (State.USER_ACTION, State.PROXY_FAULT, State.RESTORE_PENDING)
+
     def use_profile(self, config, network, probes, auth, vault):
         """Replace the active profile while the owner holds busy."""
         self.network, self.probes, self.auth, self.vault = network, probes, auth, vault

@@ -724,6 +724,10 @@ class PortalRelinkUI:
         self.account_input = self._labeled_entry(self.account_fields, "账号", app.username, row=0, col=0, padx=(0, b.px(8)))
         self.password_entry = self._labeled_entry(self.account_fields, "密码", app.password, row=0, col=1,
                                                  show="●", password_toggle=True)
+        self.auto_check = ModernCheckbutton(
+            account.body, b, text="连接到此网络时，自动切换到该方案并开启守护",
+            variable=app.auto_var, subtitle="先检查连接并保存账号。", command=app.toggle_auto_switch)
+        self.auto_check.pack(fill="x", pady=(b.px(10), 0))
         self.connection_actions = self._surface_frame(account.body)
         self.connection_actions.pack(fill="x", pady=(b.px(12), 0))
         self.connection_toggle = ModernButton(self.connection_actions, b, icon="shield", variant="primary", height=36)
@@ -800,6 +804,8 @@ class PortalRelinkUI:
             info = AUTH_LABELS[known.authentication] if known else "新网络 · 选择后设置认证方式"
             if known and known.name:
                 info = f"{choice.binding.title} · {info}"
+            if known and known.auto_switch:
+                info += " · 自动守护"
             if choice.binding.detail:
                 info += f" · {choice.binding.detail}"
             row["subtitle"].configure(text=info)
@@ -810,12 +816,14 @@ class PortalRelinkUI:
         for row in self.detected_rows[len(choices):]:
             row["frame"].pack_forget()
         hint = " ".join(result.hints) if result else ""
-        if app.active_enabled:
-            hint = "自动重连正在运行，请先暂停再切换或管理网络。"
+        if app.auto_notice:
+            hint = app.auto_notice
+        elif app.active_enabled:
+            hint = "自动重连正在运行，如需手动切换或管理网络，请先暂停。"
         elif result and not choices and not hint:
             hint = "请连接 Wi-Fi 或插入网线。也可以先选择已保存的方案。"
         elif len(choices) > 1 and not hint:
-            hint = "多个网络同时连接，请选择一个。程序不会自动切换。"
+            hint = "多个网络同时连接，仅在系统首选网络已授权时自动开启。" if app.watches_networks else "多个网络同时连接，请选择一个。"
         self.scan_hint.configure(text=hint)
         count = len(profiles.saved)
         if not count:
@@ -831,7 +839,7 @@ class PortalRelinkUI:
             connected = result and result.match(item.binding)
             row["title"].configure(text=item.title)
             info = [item.binding.title if item.name else "", item.binding.detail, AUTH_LABELS[item.authentication],
-                    "已连接" if connected else "未检测到"]
+                    "已连接" if connected else "未检测到", "自动守护" if item.auto_switch else ""]
             row["subtitle"].configure(text=" · ".join(filter(None, info)))
             selected = item is profiles.current
             row["use"].configure(text="当前" if selected else "切换", variant="secondary",
@@ -904,15 +912,28 @@ class PortalRelinkUI:
         self.account_switch.configure(text="使用已保存账号" if app.changing_credentials else "更换账号或密码",
                                       state=state)
         if saved:
-            self.account_switch.pack(before=self.connection_actions, anchor="w")
+            self.account_switch.pack(before=self.auto_check, anchor="w")
         else:
             self.account_switch.pack_forget()
         if not enabled and (not saved or app.changing_credentials):
-            self.account_fields.pack(before=self.connection_actions, fill="x", pady=(b.px(4), 0))
+            self.account_fields.pack(before=self.auto_check, fill="x", pady=(b.px(4), 0))
         else:
             self.account_fields.pack_forget()
         if not app.password.get():
             self.password_entry.set_password_hidden(True)
+        authorized = app.profiles.current.auto_switch
+        app.auto_var.set(authorized)
+        eligible = checked and saved and not app.changing_credentials
+        self.auto_check.set_enabled(not busy and bool(authorized or eligible))
+        if not eligible:
+            subtitle = "先检查连接并保存账号。已联网时也可检查，无需断网。"
+        elif authorized:
+            subtitle = "托盘运行时也生效。手动暂停后，本次连接不再自动开启。取消勾选不会暂停正在运行的守护。"
+        elif app.config.prechecked and not app.config.page_verified:
+            subtitle = "在线预检已通过。勾选后立即生效，首次登录前仍会核对站点和表单。"
+        else:
+            subtitle = "只对当前方案生效。勾选后，如已连接此网络，确认连接稳定后会开启守护。"
+        self.auto_check.sub.configure(text=subtitle)
         button, command, variant = self._reconnect_action(app.last_guard_status, from_form=True)
         self.connection_toggle.configure(text=button, command=command, variant=variant,
                                           state="disabled" if busy else "normal")
@@ -1201,6 +1222,8 @@ class PortalRelinkUI:
 
     def _reconnect_action(self, status, *, from_form=False):
         app = self.app
+        if not from_form and app.auto_switch.pending and not app.active_enabled:
+            return "本次暂不开启", app.pause, "secondary"
         if app.active_enabled:
             if not from_form and status and status.state == State.WRONG_NETWORK and app.discovery and app.discovery.choices:
                 return "暂停并选择网络", self._pause_and_choose, "secondary"
@@ -1283,6 +1306,18 @@ class PortalRelinkUI:
             badge, short, tone = "正在处理", "检测中", "warning"
             detail = REASONS.get(reason, "自动重连已开启。")
 
+        if not attention and app.auto_notice:
+            detail = app.auto_notice
+        elif not attention and app.auto_switch.pending:
+            choice, _ = app.auto_switch.pending
+            target = app.profiles.find(choice.binding)
+            if target and target.auto_switch:
+                title = f"即将开启守护：{target.title}"
+                badge, short, tone = "确认中", "确认中", "warning"
+                detail = "正在确认网络，连接稳定后将自动使用已授权的方案。"
+        elif (not attention and not app.active_enabled and app.profiles.current.auto_switch
+              and app.profiles.binding.key in app.auto_switch.held and app.discovery and app.discovery.match(app.profiles.binding)):
+            detail = "本次连接已暂停。可手动开启，或等下次接入时自动开启守护。"
         app.status_var.set(title)
         app.detail_var.set(detail)
         self.hero_pill.set(badge, tone)

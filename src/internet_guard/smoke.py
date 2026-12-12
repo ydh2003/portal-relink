@@ -194,19 +194,27 @@ class InitialInterference:
 
 
 def _profile_smoke(directory):
-    from .discovery import discover_networks
+    from .discovery import AutoSwitch, discover_networks
     from .profiles import Profiles, ProfileStore, profile_vault
 
     profiles = Profiles()
-    wifi = discover_networks(MockNetwork()).suggestion(profiles)
+    detected = discover_networks(MockNetwork())
+    wifi = detected.suggestion(profiles)
     original = profiles.with_binding(wifi.binding).select(authentication="telecom")
     original = original.with_config(original.config.with_observation(login_form=False))
-    other = original.with_binding(dataclasses.replace(wifi.binding, ssid="other")).select(authentication="telecom")
+    other = original.with_auto_switch(True).with_binding(dataclasses.replace(wifi.binding, ssid="other"))
+    other = other.select(authentication="telecom")
     with TemporaryDirectory(dir=directory) as temp:
         store = ProfileStore(Path(temp))
         store.save_profiles(other)
-        restored = store.load_profiles().with_binding(wifi.binding)
+        saved = store.load_profiles()
+        restored = saved.with_binding(wifi.binding)
+    gate = AutoSwitch()
+    stable = gate.observe(saved, detected, now=0) is None and gate.observe(saved, detected, now=4) == wifi
+    gate.hold(detected)
     return {"local_network_suggestion": wifi.access == "wifi" and not profiles.saved,
+            "switch_only_with_consent": detected.automatic(original) is None and stable,
+            "manual_pause_preserved": all(gate.observe(saved, detected, now=t) is None for t in (8, 12)),
             "network_profile_isolation": not other.config.setup_ready and
                 profile_vault(original.config).target != profile_vault(other.config).target,
             "network_profile_roundtrip": len(restored.saved) == 2 and restored.config.prechecked and

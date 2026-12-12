@@ -347,6 +347,7 @@ def test_online_setup_selfcheck_and_deferred_verification(tmp_path, monkeypatch)
         pump(lambda: not app.verify_running)
         assert app.config.prechecked and not app.config.page_verified and not app.config.probes_verified
         assert not accounts and not app.active_enabled and "预检通过" in app.page_var.get()
+        assert not app.ui.auto_check._enabled and not app.auto_var.get()
         assert app.ui.next_button.winfo_manager()
         app.probe_rows[1][0].set("https://changed.fixture/")
         assert not app.form_ready and not app.ui.next_button.winfo_manager()
@@ -526,6 +527,129 @@ def test_detect_select_return_and_manage_networks(tmp_path, monkeypatch):
         app.ui.saved_rows[0]["forget"].invoke()
         assert not app.store.load_profiles().saved and not app.saved_username and not app.active_enabled
         assert len(vault) == 1 and errors == ["detected_network_changed"]
+    finally:
+        app.root.after(100, lambda: app.loop.call_soon_threadsafe(app.guard.stop))
+        app.run()
+
+
+def test_auto_switch_in_tray_and_manual_override(tmp_path, monkeypatch):
+    if isolated_ui_case("test_auto_switch_in_tray_and_manual_override", tmp_path):
+        return
+    from dataclasses import replace
+    from unittest.mock import Mock
+    import pystray
+    from internet_guard import app as desktop
+    from internet_guard.models import Credentials, ProbeBatch, ProbeKind, ProbeResult, State
+    from internet_guard.network import WindowsNetwork
+    from internet_guard.probes import Connectivity
+    from internet_guard.profiles import NetworkBinding, Profiles, ProfileStore, profile_vault
+    from internet_guard.security import CredentialVault
+    from conftest import FakeClash, FakeNetwork, FakeSystem
+
+    native = FakeNetwork()
+    first = native.current
+    second = replace(first, ssid="other-wifi")
+    directory = tmp_path / "auto"
+    accounts = {}
+    profiles = Profiles()
+    for index, snap in enumerate((first, second)):
+        profiles = profiles.with_binding(NetworkBinding(snap.guid, snap.alias, snap.ssid))
+        cfg = replace(profiles.config, portal_origin="https://login.fixture", entry_url="https://login.fixture/")
+        profiles = profiles.with_config(cfg.with_observation(login_form=False)).with_auto_switch(index == 0)
+        accounts[profile_vault(cfg).target] = Credentials(f"fixture-{index}", "test-only-secret")
+    ProfileStore(directory).save_profiles(profiles)
+    monkeypatch.setattr(WindowsNetwork, "wifi_connections", lambda _: (native.current,))
+    monkeypatch.setattr(WindowsNetwork, "snapshot", lambda *_: native.current)
+    monkeypatch.setattr(pystray, "Icon", Mock())
+    monkeypatch.setattr(desktop, "WinInetProxy", FakeSystem)
+    monkeypatch.setattr(desktop, "ClashClient", lambda _: FakeClash())
+    monkeypatch.setattr(CredentialVault, "get", lambda v: accounts[v.target])
+    monkeypatch.setattr(CredentialVault, "saved_username", lambda v: accounts[v.target].username)
+
+    async def online(*_, **kwargs):
+        return ProbeBatch((ProbeResult(ProbeKind.ONLINE),) * 2)
+
+    monkeypatch.setattr(Connectivity, "check", online)
+    app = desktop.DesktopApp(directory)
+    errors = []
+    monkeypatch.setattr(app, "error", errors.append)
+
+    def pump(condition):
+        deadline = time.monotonic() + 8
+        while not condition() and time.monotonic() < deadline:
+            app.root.update()
+            time.sleep(0.01)
+        assert condition()
+
+    def scan():
+        # Toggling consent also requests a scan, possibly of the previous adapter.
+        pump(lambda: not app._detecting and app._auto_future is None)
+        app.refresh_networks()
+        pump(lambda: not app._detecting and app._auto_future is None)
+
+    def running(snap):
+        return (app.config.ssid == snap.ssid and app.active_enabled and app.config is app.guard.config
+                and app.last_guard_status and app.last_guard_status.state == State.ONLINE)
+
+    try:
+        # Real startup timer and hidden window: no UI refresh or manual rescan.
+        assert app.root.state() == "withdrawn" and not app.auto_var.get()
+        pump(lambda: running(first) and app._auto_future is None)
+        assert app.auto_var.get() and app.saved_username == "fixture-0"
+        assert app.guard.vault.target == profile_vault(app.config).target
+        assert not app.store.load_profiles().others[0].auto_switch
+        app.auto_switch.STABLE_SECONDS = 0  # drive the rest with explicit samples
+        app.ui.auto_check._toggle()
+        assert app.active_enabled and not app.store.load_profiles().current.auto_switch
+        app.ui.auto_check._toggle()
+        assert app.active_enabled and app.store.load_profiles().current.auto_switch
+        app.pause()
+        pump(lambda: app.guard.config is app.config)
+        scan()
+        scan()
+        assert not app.active_enabled
+        app.use_saved_network(profiles.binding)
+        assert not app.auto_var.get() and app.ui.auto_check._enabled
+        app.ui.auto_check._toggle()
+        assert app.store.load_profiles().current.auto_switch
+        app.ui.manage_button.invoke()
+        assert all("自动守护" in row["subtitle"].cget("text") for row in app.ui.saved_rows)
+        native.current = second
+        app.auto_switch.STABLE_SECONDS = 10
+        scan()
+        assert app.ui.hero_toggle_btn.cget("text") == "本次暂不开启"
+        app.ui.hero_toggle_btn.invoke()
+        app.auto_switch.STABLE_SECONDS = 0
+        scan()
+        scan()
+        assert not app.active_enabled and app.auto_var.get()
+        app.ui.auto_check._toggle()
+        app.ui.auto_check._toggle()
+        scan()
+        scan()
+        pump(lambda: running(second))
+        assert app.saved_username == "fixture-1" and app.guard.vault.target == profile_vault(app.config).target
+
+        native.current = first
+        scan()
+        scan()
+        pump(lambda: running(first))
+        assert app.saved_username == "fixture-0" and app.auto_var.get()
+        assert not any(cfg.enabled for item in app.profiles.others for cfg in item.configs.values())
+        app.pause()
+        app.password.set("unsaved-input")
+        native.current = second
+        scan()
+        scan()
+        assert not app.active_enabled and app.config.ssid == first.ssid and app.password.get() == "unsaved-input"
+        app.password.set("")
+        accounts.pop(profile_vault(profiles.config).target)
+        before = app.store.path.read_bytes()
+        scan()
+        scan()
+        assert "凭据" in app.auto_notice and not app.active_enabled and not errors
+        app.icon.notify.assert_called_once()
+        assert before == app.store.path.read_bytes() and b"test-only-secret" not in before
     finally:
         app.root.after(100, lambda: app.loop.call_soon_threadsafe(app.guard.stop))
         app.run()

@@ -84,6 +84,7 @@ class NetworkProfile:
     authentication: str = "custom"
     configs: dict = field(default_factory=default_profiles)
     name: str = ""
+    auto_signature: str = ""
 
     @property
     def title(self):
@@ -92,6 +93,24 @@ class NetworkProfile:
     @property
     def bound(self):
         return self.binding.ready(self.access)
+
+    def _authorization(self):
+        cfg = self.binding.apply(self.configs[self.authentication])
+        if not self.bound or not cfg.setup_ready or cfg.authentication != self.authentication:
+            return ""
+        # A deferred form check can complete without changing the user's consent.
+        # Changes to the network, credential scope, portal or probes cannot.
+        return hashlib.sha256((cfg.signature(page=True) + cfg.signature()).encode()).hexdigest()
+
+    @property
+    def auto_switch(self):
+        return bool(self.auto_signature) and self.auto_signature == self._authorization()
+
+    def with_auto_switch(self, enabled):
+        signature = self._authorization() if enabled else ""
+        if enabled and not signature:
+            raise ValueError("setup_not_verified")
+        return replace(self, auto_signature=signature)
 
     def paused(self):
         return replace(self, configs={key: replace(cfg, enabled=False) for key, cfg in self.configs.items()})
@@ -146,8 +165,9 @@ class Profiles:
             profiles = self._switch(target or NetworkProfile(access=access))
         else:
             profiles = replace(self, current=self.current.paused())
-        if authentication is not None:
-            profiles = replace(profiles, current=replace(profiles.current, authentication=authentication))
+        if authentication is not None and authentication != profiles.authentication:
+            profiles = replace(profiles, current=replace(profiles.current, authentication=authentication,
+                                                          auto_signature=""))
         return profiles
 
     def with_binding(self, binding, *, access=None):
@@ -183,7 +203,13 @@ class Profiles:
         return replace(self, others=tuple(item for item in self.others if item.binding.key != binding.key))
 
     def with_config(self, config):
-        return replace(self, current=replace(self.current, configs={**self.configs, self.authentication: config}))
+        item = replace(self.current, configs={**self.configs, self.authentication: config})
+        if item.auto_signature and not item.auto_switch:
+            item = item.with_auto_switch(False)
+        return replace(self, current=item)
+
+    def with_auto_switch(self, enabled):
+        return replace(self, current=self.current.with_auto_switch(enabled))
 
     def with_settings(self, **settings):
         return replace(self, current=self.current.with_settings(settings))
@@ -191,6 +217,7 @@ class Profiles:
 
 def _encode_network(item):
     return {"access": item.access, "authentication": item.authentication, "binding": asdict(item.binding),
+            "auto_signature": item.auto_signature if item.auto_switch else "",
             "name": item.name, **{key: encode_config(item.binding.apply(cfg)) for key, cfg in item.configs.items()}}
 
 
@@ -198,8 +225,9 @@ def _decode_network(data, *, active=False):
     binding = NetworkBinding(**data["binding"])
     access, auth = data["access"], data["authentication"]
     configs = {key: decode_config(data[key]) for key in AUTH_LABELS}
-    item = NetworkProfile(access, binding, auth, configs, data["name"])
+    item = NetworkProfile(access, binding, auth, configs, data["name"], data.get("auto_signature", ""))
     if (access not in ACCESS_LABELS or auth not in AUTH_LABELS or not isinstance(item.name, str)
+            or not isinstance(item.auto_signature, str)
             or len(item.name) > 32 or (item.name and not item.name.isprintable())
             or not (item.bound or (active and binding == NetworkBinding()))):
         raise ValueError("invalid_saved_configuration")
@@ -209,7 +237,7 @@ def _decode_network(data, *, active=False):
                 or not isinstance(cfg.network_scope, str)
                 or (cfg.network_scope and uuid.UUID(cfg.network_scope).hex != cfg.network_scope)):
             raise ValueError("invalid_saved_configuration")
-    return item
+    return item if item.auto_switch else item.with_auto_switch(False)
 
 
 def _migrate(access, auth, bindings, configs):

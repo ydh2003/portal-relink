@@ -13,7 +13,7 @@ from . import __version__
 
 from .clash import ClashClient
 from .config import Config, ProbeSpec, shared_settings
-from .discovery import Discovery, discover_networks
+from .discovery import AutoSwitch, Discovery, discover_networks
 from .entry import inspect_current_login
 from .guard import Guard
 from .models import AuthCode, LABELS, REASONS, State
@@ -70,6 +70,9 @@ class DesktopApp:
         self._binding_running = False
         self.discovery = None
         self._detecting = False
+        self.auto_switch = AutoSwitch()
+        self._auto_future = None
+        self.auto_notice = ""
         self.events = queue.Queue()
         self.root = tk.Tk()
         self.root.title("Internet Guard 网络守护 " + __version__)
@@ -110,6 +113,7 @@ class DesktopApp:
         self.simulation_future = None
         self.settings_status = tk.StringVar()
         self.binding_status = tk.StringVar()
+        self.auto_var = tk.BooleanVar()
         self.connection_message = ""
         self.adjust_var = tk.BooleanVar(value=self.config.allow_proxy_adjustment)
         self.username = tk.StringVar()
@@ -272,7 +276,7 @@ class DesktopApp:
     def connection_busy(self):
         return self.verify_running or self._binding_running or self._stopping
 
-    def _commit_profiles(self, profiles, *, clear=False):
+    def _persist_profiles(self, profiles):
         with self._profile_lock:
             profiles = profiles.with_settings(**shared_settings(self.config))
             config = profiles.config
@@ -289,6 +293,24 @@ class DesktopApp:
             self.last_guard_status = None
             if self.manual_future and not self.manual_future.done():
                 self.manual_future.cancel()
+        return revision
+
+    def _sync_guard(self, revision, clear=False):
+        # Called only by the worker under guard.busy, after the old tick has restored its proxy.
+        with self._profile_lock:
+            if revision != self._profile_revision or self._stopping:
+                return
+            active, access = self.config, self.profiles.access
+            if revision != self._worker_revision:
+                components = profile_components(access, active, self.network, self.directory)
+                self._worker_revision = revision
+                self.guard.use_profile(active, *components, profile_vault(active))
+            else:
+                self.guard.update(active, clear and active.enabled)
+
+    def _commit_profiles(self, profiles, *, clear=False):
+        revision = self._persist_profiles(profiles)
+        config = self.config
 
         async def update():
             if revision != self._profile_revision:
@@ -296,16 +318,7 @@ class DesktopApp:
             if not config.enabled and self.guard.config.enabled:
                 self.guard.update(dataclasses.replace(self.guard.config, enabled=False))
             async with self.guard.busy:
-                with self._profile_lock:
-                    if revision != self._profile_revision or self._stopping:
-                        return
-                    active, access = self.config, self.profiles.access
-                    if revision != self._worker_revision:
-                        components = profile_components(access, active, self.network, self.directory)
-                        self._worker_revision = revision
-                        self.guard.use_profile(active, *components, profile_vault(active))
-                    else:
-                        self.guard.update(active, clear and active.enabled)
+                self._sync_guard(revision, clear)
 
         asyncio.run_coroutine_threadsafe(update(), self.loop)
         self.ui.update_guard_status(self.last_guard_status)
@@ -371,15 +384,18 @@ class DesktopApp:
             return
         self._switch_to(self.profiles.select(**selection))
 
-    def _confirm_discard(self):
-        from tkinter import messagebox
+    def _has_draft(self):
         try:
             draft = self.candidate()
             edited = (draft.signature(page=True) != self.config.signature(page=True)
                       or draft.signature() != self.config.signature())
         except (TypeError, ValueError):
             edited = True
-        if not (edited or self.password.get() or self.username.get()):
+        return bool(edited or self.password.get() or self.username.get())
+
+    def _confirm_discard(self):
+        from tkinter import messagebox
+        if not self._has_draft():
             return True
         return messagebox.askyesno("尚有未保存的修改", "继续会放弃当前未保存的设置和账号输入。继续吗？\n"
                                    "选择“否”可返回当前页面保留输入。", default="no", parent=self.root)
@@ -394,6 +410,7 @@ class DesktopApp:
         except OSError:
             self.error("configuration_save_failed")
             return False
+        self._hold_automatic()
         if keep_form:
             self._reset_page_result()
         else:
@@ -510,6 +527,120 @@ class DesktopApp:
                 return
             self._form_dirty = True
         self.ui.refresh_connection()
+
+    @property
+    def watches_networks(self):
+        return any(item.auto_switch for item in self.profiles.saved)
+
+    def _hold_automatic(self, *, pause_current=False):
+        self.auto_notice = ""
+        current = self.profiles.binding if pause_current and self.profiles.current.bound else None
+        self.auto_switch.hold(self.discovery, current)
+
+    def toggle_auto_switch(self):
+        enabled = self.auto_var.get()
+        try:
+            if self.connection_busy or self.settings_saving or self.invalid_config:
+                return
+            if enabled:
+                if not self.form_ready or self.changing_credentials or self._has_draft():
+                    return
+                try:
+                    profile_vault(self.config).get()  # confirm readability, never retain credentials
+                except Exception as exc:
+                    self.error(credential_error_code(exc))
+                    return
+            self._commit_profiles(self.profiles.with_auto_switch(enabled))
+            self.auto_notice = ""
+            self.auto_switch.release(self.profiles.binding)
+            if enabled:
+                self.refresh_networks()
+        except OSError:
+            self.error("configuration_save_failed")
+        finally:
+            self.ui.update_guard_status(self.last_guard_status)
+
+    def _automatic_allowed(self):
+        return not (self.connection_busy or self.settings_saving or self.invalid_config or
+                    not self.guard.automatic_switch_allowed or
+                    self.changing_credentials or self.root.tk.call("grab", "current", self.root) or
+                    (self.manual_future and not self.manual_future.done()) or self._has_draft())
+
+    def _observe_networks(self, result):
+        if not self.watches_networks:
+            self.auto_switch.pending = None
+            return
+        choice = self.auto_switch.observe(self.profiles, result, allowed=self._automatic_allowed())
+        if choice and self._auto_future is None:
+            original = self.profiles
+            task = self._prepare_automatic(original, choice)
+            self._auto_future = asyncio.run_coroutine_threadsafe(task, self.loop)
+            self._auto_future.add_done_callback(lambda f: self.events.put(("auto_done", (original, choice, f))))
+
+    async def _prepare_automatic(self, original, choice):
+        # Wait for any login (including its finally/restore) before re-reading the network.
+        # Keep busy until Tk accepts or declines: no old tick may start in the handoff gap.
+        async with self.guard.busy:
+            guard = self.guard
+            if (self._stopping or self.profiles is not original or guard.config is not self.config
+                    or not guard.automatic_switch_allowed):
+                return
+            restored = await guard.coordinator.restore()
+            if not restored.complete:
+                guard.emit(State.RESTORE_PENDING, "proxy_restore_failed")
+                return
+            if restored.conflict:
+                guard.blocked = "manual_proxy_change_preserved"
+                guard.emit(State.USER_ACTION, guard.blocked)
+                return
+            started = time.monotonic()
+            fresh = await asyncio.to_thread(discover_networks, self.network)
+            if fresh.automatic(original) != choice or self.profiles is not original or self._stopping:
+                return
+            target = original.with_binding(choice.binding, access=choice.access)
+            cfg = dataclasses.replace(target.config, enabled=True)
+            cfg.validate()
+            try:
+                await asyncio.to_thread(profile_vault(cfg).get)
+            except Exception:
+                return "未能读取已保存的账号，请检查 Windows 凭据后手动开启。"
+            decision = self.loop.create_future()
+            self.events.put(("auto_ready", (original, target.with_config(cfg), fresh, decision, started)))
+            # Also release busy if Tk has been closed without processing its event queue.
+            while not decision.done() and not self._stopping:
+                await asyncio.wait((decision,), timeout=1)
+            if decision.done() and decision.result() is not None:
+                self._sync_guard(decision.result())
+
+    def _finish_automatic(self, original, target, fresh, decision, started):
+        revision = None
+        try:
+            now = time.monotonic()
+            if (self.profiles is not original or not self._automatic_allowed() or now - started > 2
+                    or not self.auto_switch.confirmed(fresh.automatic(original), now)):
+                return
+            try:
+                revision = self._persist_profiles(target)
+            except (ValueError, OSError):
+                self._automatic_failed(target.binding, "未能保存设置，请检查目录权限后手动开启。")
+                return
+            self.discovery = fresh
+            self.auto_notice = ""
+            self.auto_switch.release(target.binding)
+            self._load_connection_form()
+            self.binding_status.set("已自动选用此方案并开启守护。")
+            self.ui.update_guard_status(self.last_guard_status)
+            self.request_telemetry_refresh()
+        finally:
+            if not self._stopping:
+                self.loop.call_soon_threadsafe(decision.set_result, revision)
+
+    def _automatic_failed(self, binding, message):
+        self.auto_switch.hold(self.discovery)
+        self.auto_notice = f"{self.profiles.find(binding).title} 未自动开启：{message}"
+        self.ui.refresh_networks()
+        if self.root.state() == "withdrawn":
+            self.icon.notify(message, "Portal Relink · 未自动开启守护")
 
     def refresh_networks(self):
         if self._detecting or self._stopping or not hasattr(self, "loop") or self.loop.is_closed():
@@ -678,6 +809,7 @@ class DesktopApp:
                 raise ValueError("portal_url_required")
             if not all((cfg.username_selector, cfg.password_selector, cfg.submit_selector)):
                 raise ValueError("missing_login_controls")
+            keep_authorization = self.profiles.with_config(cfg).current.auto_switch
             if not cfg.enabled:
                 # Revoke first; merge earlier evidence only after a successful, unchanged check.
                 pending = dataclasses.replace(cfg, page_verified=False, precheck_signature="")
@@ -714,7 +846,7 @@ class DesktopApp:
 
         operation = asyncio.wait_for(verify(), self.VERIFY_TIMEOUT)
         self.verify_future = asyncio.run_coroutine_threadsafe(operation, self.loop)
-        self.verify_future.add_done_callback(lambda f: self.events.put(("verified", (f, cfg))))
+        self.verify_future.add_done_callback(lambda f: self.events.put(("verified", (f, cfg, keep_authorization))))
         self.verification_tick()
 
     def verification_tick(self):
@@ -728,7 +860,7 @@ class DesktopApp:
         if self.verify_future is not None:
             self.verify_future.cancel()
 
-    def verified_result(self, future, checked):
+    def verified_result(self, future, checked, keep_authorization=False):
         if self._stopping:
             return
         outcome, evidence, srun_evidence = None, None, None
@@ -764,7 +896,7 @@ class DesktopApp:
         if login_form is not None and not checked.enabled:
             try:
                 cfg = checked.with_observation(login_form=login_form)
-                self._commit_profiles(self.profiles.with_config(cfg))
+                self._commit_profiles(self.profiles.with_config(cfg).with_auto_switch(keep_authorization))
             except (OSError, ValueError):
                 outcome, login_form, srun_evidence, evidence = "configuration_save_failed", None, None, None
 
@@ -853,10 +985,17 @@ class DesktopApp:
             del password
 
         try:
-            self._commit_profiles(self.profiles.with_config(cfg), clear=enable)
+            profiles = self.profiles.with_config(cfg)
+            if editing:
+                profiles = profiles.with_auto_switch(False)
+            self._commit_profiles(profiles, clear=enable)
         except OSError:
             self.error("configuration_save_failed")
             return
+        if self.watches_networks:
+            self._hold_automatic()
+            if enable:
+                self.auto_switch.release(self.profiles.binding)
         self._refresh_account()
         self._reset_page_result()
         self.connection_message = "已开启自动重连。" if enable else "已保存设置，自动重连已暂停。"
@@ -877,7 +1016,11 @@ class DesktopApp:
         self.save_connection(enable=True, use_form=False)
 
     def pause(self):
+        self._hold_automatic(pause_current=True)
+        self.binding_status.set("")
+        self.connection_message = ""
         if not self.active_enabled:
+            self.ui.refresh_networks()
             return True
         try:
             self._commit_profiles(self.profiles.with_config(dataclasses.replace(self.config, enabled=False)))
@@ -1062,7 +1205,8 @@ class DesktopApp:
         if self._stopping:
             return
         from tkinter import messagebox
-        if messagebox.askyesno("退出", "退出前会还原临时代理并暂停自动重连。下次启动时也会保持暂停。", parent=self.root):
+        restart = "下次启动时，已勾选自动切换的网络会重新开启守护。" if self.watches_networks else "下次启动时也会保持暂停。"
+        if messagebox.askyesno("退出", "退出前会还原临时代理并暂停自动重连。" + restart, parent=self.root):
             if not self.pause():
                 return
             self._stopping = True
@@ -1080,8 +1224,8 @@ class DesktopApp:
             visible = False
         if visible and time.monotonic() - self._last_telemetry_at >= 4.0:
             self.request_telemetry_refresh()
-            if self.ui.active_page in ("overview", "connect"):
-                self.refresh_networks()
+        if self.watches_networks or (visible and self.ui.active_page in ("overview", "connect")):
+            self.refresh_networks()
         self.root.after(4000, self._auto_telemetry_tick)
 
     def refresh_status(self):
@@ -1143,9 +1287,28 @@ class DesktopApp:
                     try:
                         result = value.result()
                     except Exception:
-                        result = Discovery(hints=("暂时无法识别网络，请刷新重试。",))
-                    if self.discovery != result and not self._binding_running:
+                        result = Discovery(hints=("暂时无法识别网络，请刷新重试。",), uncertain=frozenset(("wired", "wifi")))
+                    pending = self.auto_switch.pending
+                    self._observe_networks(result)
+                    changed = self.discovery != result and not self._binding_running
+                    if changed:
                         self.discovery = result
+                        self.auto_notice = ""
+                    if changed or pending != self.auto_switch.pending:
+                        self.ui.refresh_networks()
+                elif kind == "auto_ready" and not self._stopping:
+                    self._finish_automatic(*value)
+                elif kind == "auto_done" and not self._stopping:
+                    original, choice, future = value
+                    self._auto_future = None
+                    self.auto_switch.pending = None
+                    try:
+                        message = future.result()
+                    except Exception:
+                        message = "无法确认网络或代理状态，请检查后手动开启。"
+                    if message and self.profiles is original:
+                        self._automatic_failed(choice.binding, message)
+                    else:
                         self.ui.refresh_networks()
                 elif kind == "telemetry":
                     self._telemetry_inflight = False
