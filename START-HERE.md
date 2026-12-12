@@ -18,4 +18,4 @@
 
 从 v0.1.6 或更早版本升级时，先从托盘退出旧程序，再打开新版解压目录里的 `InternetGuard.exe`。如果已设置开机启动，请用新版的 `Install.ps1` 更新该安装。托盘退出会保存暂停状态，可在新版窗口重新启用守护。关闭设置窗口只会隐藏到托盘。
 
-如需登录 Windows 后自动启动，可运行随包的 `Install.ps1`。安装、诊断、HTTP 门户的传输风险以及卸载的详细说明见 [README](README.md)。
+如需登录 Windows 后自动启动，先从托盘退出程序，再运行随包的 `Install.ps1`。安装、诊断、HTTP 门户的传输风险以及卸载说明见[在线使用手册](https://github.com/ydh2003/portal-relink/blob/main/GUIDE.md)，或直接打开解压包中的 `README.md` 离线阅读。

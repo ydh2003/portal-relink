@@ -24,7 +24,8 @@ try {
     Get-ChildItem -LiteralPath $env:PLAYWRIGHT_BROWSERS_PATH | Where-Object {$_.Name -ne '.links'} | Copy-Item -Destination $BrowserOut -Recurse -Force
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Install.ps1') -Destination $Out
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Uninstall.ps1') -Destination $Out
-    Copy-Item -LiteralPath (Join-Path $Root 'README.md') -Destination $Out
+    # Ship the self-contained manual under the filename supported by existing updaters.
+    Copy-Item -LiteralPath (Join-Path $Root 'GUIDE.md') -Destination (Join-Path $Out 'README.md')
     Copy-Item -LiteralPath (Join-Path $Root 'START-HERE.md') -Destination $Out
     Copy-Item -LiteralPath (Join-Path $Root 'CHANGELOG.md') -Destination $Out
     Copy-Item -LiteralPath (Join-Path $Root 'LICENSE') -Destination $Out

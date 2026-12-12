@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="46" viewBox="0 0 240 46" role="img" aria-labelledby="title">
+  <title id="title">下载 Windows x64 版（ZIP）</title>
+  <rect width="240" height="46" rx="10" fill="#2259db"/>
+  <path d="M23 14v12m-5-5 5 5 5-5m-13 6v4h16v-4" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="43" y="29" font-family="Segoe UI,Microsoft YaHei,PingFang SC,sans-serif" font-weight="600" font-size="16" fill="white">下载 Windows x64</text>
+  <rect x="187" y="12" width="40" height="22" rx="5" fill="#fff" opacity=".17"/>
+  <text x="207" y="28" text-anchor="middle" font-size="13" font-weight="bold" font-family="Segoe UI,Arial,sans-serif" fill="white">ZIP</text>
+</svg>

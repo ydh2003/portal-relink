@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1120" height="272" viewBox="0 0 1120 272" role="img" aria-labelledby="title description">
+  <title id="title">Portal Relink · Windows 校园网自动重连</title>
+  <desc id="description">夜幕下，发光的网络连线从宿舍穿过校园钟楼，延伸到实验楼。</desc>
+  <defs>
+    <clipPath id="frame"><rect width="1120" height="272" rx="21"/></clipPath>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#102262"/><stop offset=".48" stop-color="#3459be"/>
+      <stop offset=".78" stop-color="#9389de"/><stop offset="1" stop-color="#ffc496"/>
+    </linearGradient>
+    <linearGradient id="night">
+      <stop stop-color="#071737"/><stop offset=".28" stop-color="#0d2254"/>
+      <stop offset=".65" stop-color="#142b6c" stop-opacity=".1"/><stop offset="1" stop-color="#142b6c" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="dusk"><stop stop-color="#ffcda6"/><stop offset=".48" stop-color="#fa9eb3" stop-opacity=".58"/><stop offset="1" stop-color="#ff8ebe" stop-opacity="0"/></radialGradient>
+    <linearGradient id="roof" x2="0" y2="1"><stop stop-color="#385394"/><stop offset="1" stop-color="#152c64"/></linearGradient>
+    <linearGradient id="glass" x2="0" y2="1"><stop stop-color="#ffe0a2"/><stop offset="1" stop-color="#ee8d65"/></linearGradient>
+    <linearGradient id="mark" x2=".75" y2="1"><stop stop-color="#4cc9ff"/><stop offset=".52" stop-color="#3e82ff"/><stop offset="1" stop-color="#2651de"/></linearGradient>
+    <linearGradient id="pulse"><stop stop-color="#81dffb" stop-opacity="0"/><stop offset=".3" stop-color="#82faff"/><stop offset="1" stop-color="#6affe1"/></linearGradient>
+    <pattern id="windows" width="26" height="17" patternUnits="userSpaceOnUse">
+      <path fill="#6584cd" d="M2 2h7v9H2z"/><path fill="#334f92" d="M15 2h7v9h-7z"/>
+    </pattern>
+    <pattern id="panes" width="12" height="18" patternUnits="userSpaceOnUse"><path fill="#ffe0a4" d="M0 0h10v15H0z"/></pattern>
+    <filter id="glow" x="-120%" y="-120%" width="340%" height="340%"><feGaussianBlur stdDeviation="5"/></filter>
+    <path id="star" d="M0-5Q.8-.8 4.5 0Q.7.8 0 5Q-.7.8-4.5 0Q-.7-.8 0-5"/>
+    <g id="point"><circle r="11" fill="#58f5fa" opacity=".68" filter="url(#glow)"/><circle r="7" fill="#143c81" stroke="#68ffed" stroke-width="2"/><circle r="3.5" fill="#ddfff7"/></g>
+    <g id="tree"><path d="M-1 0v-27h2V0z"/><path d="M-3-6Q-16-7-9-24L-4-38Q0-49 4-39L10-21Q15-5-3-6"/></g>
+    <g id="grove"><use xlink:href="#tree" transform="translate(4 -1) scale(.75)"/><use xlink:href="#tree" x="22"/><use xlink:href="#tree" transform="translate(39 1) scale(.7)"/></g>
+    <g id="lamp"><path stroke="#102458" stroke-width="2.5" d="M0 0v-29"/><circle cy="-29" r="7" fill="#ffc47d" filter="url(#glow)"/><circle cy="-29" r="3" fill="#fff4b9"/></g>
+    <path id="link" d="M465 160Q550 185 635 129Q740 33 879 74Q1008 119 1043 90Q1093 58 1146 86"/>
+    <g id="wing">
+      <path fill="#213e80" d="M0 0h114v64H0z"/><path fill="#455fa3" d="M0 1h114v3H0z"/>
+      <path fill="url(#windows)" d="M0 5h114v58H0z"/>
+      <path fill="#ffcf8b" d="M2 19h7v9H2zM15 19h7v9h-7zM41 2h7v9h-7zM67 36h7v9h-7zM80 36h7v9h-7zM93 19h7v9h-7z"/>
+      <path fill="#112658" d="M-4-4h122v5H-4zM0 14h114v3H0zM0 31h114v3H0zM0 48h114v3H0z"/>
+    </g>
+  </defs>
+  <g clip-path="url(#frame)">
+    <path fill="url(#sky)" d="M0 0h1120v272H0z"/>
+    <ellipse fill="url(#dusk)" cx="890" cy="225" rx="326" ry="173"/>
+    <g fill="#fff" opacity=".77">
+      <use xlink:href="#star" x="526" y="68"/><use xlink:href="#star" x="673" y="32"/>
+      <use xlink:href="#star" x="977" y="46"/><use xlink:href="#star" x="1092" y="117"/>
+      <path stroke="white" stroke-width="2.4" stroke-linecap="round" d="M402 30h0m48 49h0m57 118h0m42-78h0m16-75h0m51 20h0m28 21h0m62 32h0m23-80h0m71-20h0m31 29h0m29 50h0m25-69h0m37 3h0m29 56h0m54-73h0m82 8h0m-17 116h0"/>
+      <path d="M610 39l-61 32 4-4zM982 61l-36 21 1-3z"/>
+    </g>
+    <path fill="#fff7d7" d="M1047 24a18 18 0 1 0 19 27 19 19 0 0 1-19-27"/>
+    <g fill="#f6c0df" opacity=".42"><path d="M539 158h163l-56-6-25-8-11 3-25-4zM871 144h176l-59-6-31-13-13 3-13-2z"/><path d="M908 156h113l-40-5-22 1zM720 113h70l-20-5-15 2z"/></g>
+    <path fill="#6d70b3" d="M380 213l138-37 64 9 109-28 43 12 50 5 94 25 101-40 54 16 87-31v129H380z"/>
+    <path fill="#465799" d="M364 226l73-7 67-23 98 4 63 19 150-39 108 30 46-17 68-7 83 12v74H364z"/>
+    <path fill="#364f94" d="M479 262v-44h25v-15h25v-6h35v-10h21v15h66v-12h70v11h33v-32h21v43h102v-15h15v-30h16v10h20v13h84v35h128v47z"/>
+    <g fill="#273d76"><use xlink:href="#grove" x="501" y="228"/><use xlink:href="#grove" x="691" y="224"/><use xlink:href="#grove" x="913" y="219"/></g>
+    <path fill="#1e3875" d="M578 165h93v86h-93z"/><path fill="url(#windows)" d="M581 169h86v80h-86z"/>
+    <path fill="#ffd697" d="M587 172h7v9h-7zM600 172h7v9h-7zM639 189h7v9h-7zM652 189h7v9h-7zM613 206h7v9h-7zM639 223h7v9h-7z"/>
+    <path fill="#122755" d="M573 160h104v7H573zM590 151h23v12h-23zM653 155h9v8h-9zM669 165l21 11v72h-21z"/>
+    <use xlink:href="#wing" transform="translate(684 187)"/><use xlink:href="#wing" transform="translate(971 187)"/>
+    <path fill="#142a59" d="M982 186v-22h36v-8h53v-13h42v13h12v94h-45v-64z"/>
+    <path fill="url(#windows)" d="M1026 160h89v23h-89zM1092 186h31v56h-31z"/>
+    <path fill="#ffcd99" d="M1042 172h7v9h-7zM1055 172h7v9h-7zM1094 206h7v9h-7z"/>
+    <!-- The clock tower and its two arcades. -->
+    <g transform="translate(856 0)">
+      <path fill="#304b88" d="M-100 181h200v65h-200zM-21 138h42v61h-42z"/>
+      <path fill="#152d64" d="M-107 183l13-13h71v13zM107 183l-13-13H23v13zM-27 138l27-22 27 22z"/>
+      <path fill="#132757" d="M-27 137h54v4h-54zM-23 164h46v4h-46zM-104 183h208v4h-208z"/>
+      <path fill="none" stroke="#152a5a" stroke-width="2" d="M0 124v-12"/>
+      <circle cy="152" r="10" fill="#142956"/><circle cy="152" r="8" fill="#fff1bd"/>
+      <path stroke="#1a3371" stroke-width="1.6" d="M-4 154l4-2v-6" fill="none"/>
+      <path fill="url(#panes)" d="M-96 193h57v41h-57zM39 193h57v41H39z"/>
+      <path fill="#16295d" d="M-36 247v-62l36-19 36 19v62z"/>
+      <path fill="url(#glass)" d="M-25 239v-36q0-6 5-6t5 6v36zM25 239v-36q0-6-5-6t-5 6v36zM-9 239v-42q0-11 9-11t9 11v42z"/>
+      <path stroke="#6a79bd" stroke-width="2.5" d="M-40 188l40-21 40 21M-34 192h68" fill="none"/>
+      <path fill="#465b99" d="M-43 237h86v4h-86zM-50 242H50v4H-50z"/>
+    </g>
+    <g fill="#102451"><use xlink:href="#grove" x="550" y="256"/><use xlink:href="#grove" x="666" y="245"/><use xlink:href="#grove" x="754" y="255"/><use xlink:href="#grove" x="934" y="249"/><use xlink:href="#grove" x="1067" y="238"/></g>
+    <path d="M0 262Q444 187 686 236Q834 255 984 230Q1048 222 1120 226V272H0Z" fill="#102451"/>
+    <path fill="#0a1939" d="M0 237Q200 258 494 225Q587 210 720 252Q833 286 1039 238L1120 224V272H0Z"/>
+    <g fill="#0a1939"><use xlink:href="#grove" transform="translate(496 235) scale(1.6)"/><use xlink:href="#grove" transform="translate(613 239) scale(.93)"/><use xlink:href="#grove" transform="translate(1054 241) scale(1.65)"/></g>
+    <use xlink:href="#lamp" x="662" y="250"/><use xlink:href="#lamp" x="737" y="255"/><use xlink:href="#lamp" x="800" y="258"/><use xlink:href="#lamp" x="914" y="254"/><use xlink:href="#lamp" x="990" y="250"/>
+    <path fill="url(#night)" d="M0 0h1120v272H0z"/>
+    <!-- A single connection runs from the dorm to the lab. -->
+    <g fill="none" stroke="url(#pulse)"><use xlink:href="#link" stroke-width="5" opacity=".75" filter="url(#glow)"/><use xlink:href="#link" stroke-dasharray="4 7" stroke-linecap="round" stroke-width="2"/></g>
+    <use xlink:href="#point" x="635" y="129"/><use xlink:href="#point" x="1043" y="90"/>
+    <g transform="translate(856 70)">
+      <circle r="43" fill="#1458c2" stroke="#9dbbfd" stroke-opacity=".7" stroke-width="1.5"/>
+      <circle r="37" fill="url(#mark)"/><g fill="none" stroke="#fff" stroke-width="5.8" stroke-linecap="round"><path d="M-22-6Q0-25 22-6M-13 4Q0-8 13 4"/></g><circle cy="14" r="4" fill="#b6fff2"/>
+    </g>
+    <!-- Portal Relink's shield, matching the desktop application. -->
+    <g transform="translate(61 78)">
+      <rect width="68" height="68" rx="19" fill="url(#mark)"/>
+      <path d="M34 11l21 8-2 19-19 20-19-20-2-19z" stroke="#fff" stroke-width="4.2" stroke-linejoin="round" fill="#65d4ff" fill-opacity=".4"/>
+      <path d="M24 34l8 8 13-16" fill="none" stroke="#fff" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+    <text x="149" y="137" font-family="Segoe UI,Helvetica,Arial,sans-serif" font-size="68" font-weight="700" letter-spacing="-2.6" fill="#fff">Portal Relink</text>
+    <text x="61" y="201" font-family="Segoe UI,Microsoft YaHei,PingFang SC,sans-serif" font-size="30" font-weight="500" letter-spacing="1.2" fill="#d2e5ff">Windows 校园网自动重连</text>
+  </g>
+</svg>
